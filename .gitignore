@@ -23,3 +23,5 @@ storage/
 
 # local agent settings
 .claude/
+.vercel
+.env*

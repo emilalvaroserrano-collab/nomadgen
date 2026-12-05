@@ -4,6 +4,31 @@ Goal: production NomadGen on Vercel generates with the MacBook-hosted models
 (FLUX image, LTX video, Hailuo H3 via Phosphene) over a permanent HTTPS
 tunnel — never `localhost` in production.
 
+## Current state (2026-12-05, interim quick tunnel)
+
+- **Tunnel**: launchd service `com.abitech.tunnel-media` runs
+  `cloudflared tunnel --url http://127.0.0.1:7865` (KeepAlive, logs
+  `/tmp/cf-media.log`). Current hostname:
+  `apartments-attorney-participants-instead.trycloudflare.com`
+  (verified: `/health` 200 and authenticated `/v1/models` over HTTPS).
+  ⚠️ Quick-tunnel hostnames change when the tunnel restarts — if it does,
+  update `MEDIA_API_BASE_URL` in Vercel (below) and redeploy. The permanent
+  named tunnel (blockers below) removes this caveat.
+- **Vercel env** (`nomadgen`, team `emilalvaroserrano-4332s-projects`):
+  production + preview set to the tunnel hostname with
+  `MEDIA_API_TOKEN` (secret), `IMAGE_PROVIDER=local_mlx`,
+  `IMAGE_DEFAULT_MODEL=flux2-klein-4b-mflux-q8`, `VIDEO_PROVIDER=local_mlx`,
+  `VIDEO_DEFAULT_MODEL=ltx-2.5-q4`, `MEDIA_STREAMING_ENABLED=true`,
+  `MEDIA_PORTRAIT_PRESET=trim`. `PHOSPHENE_API_BASE_URL` intentionally not
+  set remotely (H3 stays loopback-only until Phosphene is tunneled).
+- **Deployed verification**: `https://nomadgen.vercel.app` serves the
+  current code; unauthenticated `/api/media/info` returns the actionable
+  401 gate (not the old loopback 403), and `/api/media/session` rejects
+  garbage tokens with 401. A signed-in browser session is required for
+  end-to-end generation from the deployed site.
+- **Token hygiene**: the Mac API token was shared in chat during setup —
+  rotate it (Mac API + local `.env` + Vercel env) after this interim setup.
+
 ## Audit findings (2026-12-05)
 
 | Service | Where it runs | Reachable remotely? |
