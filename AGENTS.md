@@ -83,7 +83,11 @@ Phosphene still fail closed. The storyboard panel auto-produces by default (imag
 reference/scene → final, preserving QA-passed clips; toggle in the panel header, stops on failure
 for the Continue/Restart recovery card). Provider resolution order (user config → server env →
 built-in defaults, never paid without an explicit key) lives in `provider-registry.ts` and is
-displayed in Settings; it carries only `apiKeyConfigured` booleans, never key material.
+displayed in Settings; it carries only `apiKeyConfigured` booleans, never key material. Remote
+deployment: `MEDIA_API_BASE_URL` must be the Cloudflare Tunnel HTTPS hostname in production
+(loopback is rejected when `VERCEL_ENV` is set); CF Access service-token headers and the
+Firebase-token media gate (loopback-free in dev) are wired — see `REMOTE_INFERENCE.md` for the
+one-time tunnel/Vercel setup and its blockers.
 
 ## Template shell (don't break)
 

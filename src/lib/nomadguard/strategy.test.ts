@@ -4,9 +4,11 @@ import test from "node:test";
 import {
   composeCommercialVideoPrompt,
   extractJson,
+  identityLine,
   normalizePlan,
   normalizeStoryboard,
 } from "./strategy.ts";
+import type { StoryboardInput } from "./schemas.ts";
 import { readOllamaChatStream } from "./ollama.ts";
 
 const demoStrategy = JSON.parse(
@@ -103,4 +105,43 @@ test("every still prompt keeps the same character, and the lock is not repeated"
   assert.match(video, /IDENTITY LOCK/);
   assert.match(video, /sand wool coat/);
   assert.equal(video.split("IDENTITY LOCK").length, 2);
+});
+
+test("the identity line falls back when no character is described", () => {
+  const fallback = "one specific traveler, with the same face, hair, and clothing in every frame";
+  assert.equal(identityLine(), fallback);
+  assert.equal(
+    identityLine({ characterRegistry: [] } as unknown as StoryboardInput),
+    fallback,
+  );
+});
+
+test("commercial prompt composition tolerates a storyboard without a character registry", () => {
+  const board = {
+    characterRegistry: [],
+    scenes: [
+      {
+        id: "scene-01",
+        start: 0,
+        end: 3,
+        duration: 3,
+        purpose: "hook",
+        description: "Close on the departure board.",
+        camera: "Push-in",
+        lighting: "Terminal light",
+        environment: "Airport terminal",
+        characterAction: "She looks up.",
+        imagePrompt: "A traveler at the gate.",
+        videoPrompt: "The traveler looks up.",
+        negativePrompt: "Cartoon.",
+        voiceover: "",
+        onScreenText: "",
+        soundEffects: [],
+        transition: "cut",
+      },
+    ],
+  } as unknown as StoryboardInput;
+  const video = composeCommercialVideoPrompt(board);
+  assert.match(video, /IDENTITY LOCK/);
+  assert.match(video, /one specific traveler/);
 });

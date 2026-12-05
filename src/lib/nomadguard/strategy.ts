@@ -276,8 +276,8 @@ OPERATIONAL RULES:
 - Ensure the selected angle exists in the angles array.
 - Return only actionable, production-ready creative strategy.`;
 
-export function identityLine(board: StoryboardInput): string {
-  const people = board.characterRegistry
+export function identityLine(board?: StoryboardInput): string {
+  const people = (board?.characterRegistry ?? [])
     .map((person) => person.description.trim())
     .filter(Boolean);
   return (
@@ -304,19 +304,19 @@ export function craftStillPrompt(
     .join(" ");
 }
 
-export function composeCommercialVideoPrompt(board: StoryboardInput): string {
-  const beats = board.scenes
+export function composeCommercialVideoPrompt(board?: StoryboardInput): string {
+  const beats = (board?.scenes ?? [])
     .map(
       (scene) =>
         `${scene.start}–${scene.end}s (${scene.purpose}): ${scene.videoPrompt || scene.characterAction}`,
     )
     .join("\n");
   return [
-    `Photorealistic ${board.aspectRatio} social advertisement, ${board.duration} seconds, one continuous commercial.`,
-    board.visualStyle,
+    `Photorealistic ${board?.aspectRatio ?? "9:16"} social advertisement, ${board?.duration ?? 0} seconds, one continuous commercial.`,
+    board?.visualStyle ?? "",
     `${LOCK}. ${identityLine(board)}. The same face, hair, skin tone, clothing, and signature prop in every second. No identity drift, no costume change, no second person replacing the hero.`,
     beats,
-    `Spoken line, do not render as text: ${board.narration}`,
+    `Spoken line, do not render as text: ${board?.narration ?? ""}`,
     "No on-screen text, logos, watermarks, or subtitles.",
   ].join("\n");
 }

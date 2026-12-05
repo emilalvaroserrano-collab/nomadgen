@@ -112,6 +112,20 @@ function authorization(config: OpenCodeConfig): string {
   return `Basic ${Buffer.from(`${config.username}:${config.password}`).toString("base64")}`;
 }
 
+/**
+ * Cloudflare Access service-token headers, when the gateway sits behind a
+ * Cloudflare Tunnel + Access policy. Server env only; absent locally.
+ */
+function cfAccessHeaders(): Record<string, string> {
+  const id = process.env.CF_ACCESS_CLIENT_ID?.trim();
+  const secret = process.env.CF_ACCESS_CLIENT_SECRET?.trim();
+  if (!id || !secret) return {};
+  return {
+    "CF-Access-Client-Id": id,
+    "CF-Access-Client-Secret": secret,
+  };
+}
+
 function errorFromStatus(
   status: number,
   body: string,
@@ -177,6 +191,7 @@ async function request<T>(
       method: options.method ?? "GET",
       headers: {
         authorization: authorization(config),
+        ...cfAccessHeaders(),
         ...(options.body === undefined
           ? {}
           : { "content-type": "application/json" }),
@@ -620,6 +635,7 @@ function subscribeEvents(
       response = await fetch(`${config.baseUrl}/api/event`, {
         headers: {
           authorization: authorization(config),
+          ...cfAccessHeaders(),
           accept: "text/event-stream",
         },
         signal: controller.signal,

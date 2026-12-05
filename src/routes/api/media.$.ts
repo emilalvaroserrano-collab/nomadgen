@@ -11,13 +11,43 @@ import {
   watchMediaRun,
 } from "@/lib/nomadguard/media-pipeline.server";
 import {
+  authorizeMediaRequest,
   MacErrorResponse,
-  requireLocalMediaRequest,
+  MEDIA_SESSION_COOKIE,
+  verifyFirebaseIdToken,
 } from "@/lib/nomadguard/media-access.server";
 
 async function mediaRequest(request: Request, splat: string) {
   try {
-    requireLocalMediaRequest(request, getRequestIP());
+    // Session mint: exchange a Firebase ID token for an HttpOnly cookie so
+    // SSE (EventSource) and server-function RPCs can authorize remotely.
+    if (request.method === "POST" && splat === "session") {
+      const origin = request.headers.get("origin");
+      const url = new URL(request.url);
+      if (origin && origin !== url.origin) {
+        return Response.json(
+          { error: "The media session request must come from this NomadGuard instance." },
+          { status: 403 },
+        );
+      }
+      const body = (await request.json().catch(() => null)) as {
+        idToken?: unknown;
+      } | null;
+      const idToken = typeof body?.idToken === "string" ? body.idToken : "";
+      if (!(await verifyFirebaseIdToken(idToken))) {
+        return Response.json({ error: "Invalid or expired sign-in token." }, { status: 401 });
+      }
+      const secure = url.protocol === "https:" ? "; Secure" : "";
+      return Response.json(
+        { ok: true },
+        {
+          headers: {
+            "set-cookie": `${MEDIA_SESSION_COOKIE}=${encodeURIComponent(idToken)}; HttpOnly; Path=/; Max-Age=3000; SameSite=Lax${secure}`,
+          },
+        },
+      );
+    }
+    await authorizeMediaRequest(request, getRequestIP());
     const [route, id, action, extra] = splat.split("/");
     if (request.method === "GET") {
       if (route === "info" && !id)

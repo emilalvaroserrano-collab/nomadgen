@@ -59,8 +59,16 @@ function phospheneBaseUrl() {
 async function phospheneRequest(path: string, init: RequestInit = {}) {
   const base = phospheneBaseUrl();
   if (!base) throw new Error("PHOSPHENE_API_BASE_URL is not configured.");
+  const headers = new Headers(init.headers);
+  const cfId = process.env.CF_ACCESS_CLIENT_ID?.trim();
+  const cfSecret = process.env.CF_ACCESS_CLIENT_SECRET?.trim();
+  if (cfId && cfSecret) {
+    headers.set("CF-Access-Client-Id", cfId);
+    headers.set("CF-Access-Client-Secret", cfSecret);
+  }
   const response = await fetch(`${base}${path}`, {
     ...init,
+    headers,
     cache: "no-store",
     redirect: "error",
     signal: init.signal ?? AbortSignal.timeout(15_000),

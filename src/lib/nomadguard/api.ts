@@ -2519,11 +2519,11 @@ export const generateStill = createServerFn({ method: "POST" })
     try {
       const { getRequest, getRequestIP } =
         await import("@tanstack/react-start/server");
-      const { requireLocalMediaRequest } =
+      const { authorizeMediaRequest } =
         await import("./media-access.server");
       const { generateMacStill } = await import("./media-pipeline.server");
       const request = getRequest();
-      requireLocalMediaRequest(request, getRequestIP());
+      await authorizeMediaRequest(request, getRequestIP());
       const result = await generateMacStill(
         data.prompt,
         data.aspectRatio,

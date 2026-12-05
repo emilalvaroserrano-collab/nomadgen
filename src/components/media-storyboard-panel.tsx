@@ -280,7 +280,7 @@ export function MediaStoryboardPanel({
   if (board) {
     const byId = new Map<string, { char: CharacterCharacter; scenes: string[] }>();
     board.scenes.forEach((scene, index) => {
-      for (const char of scene.characterRegistry ?? []) {
+      for (const char of scene?.characterRegistry ?? []) {
         const entry = byId.get(char.id) ?? { char, scenes: [] };
         entry.scenes.push(`Scene ${index + 1}`);
         byId.set(char.id, entry);

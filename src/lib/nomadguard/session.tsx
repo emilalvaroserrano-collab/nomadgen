@@ -16,6 +16,7 @@ import {
 } from "@/lib/firebase";
 import { saveCartesiaKey, saveGeminiKey, saveHiggsfieldKey, saveOllamaKey, saveXaiKey } from "@/lib/nomadguard/api";
 import { useStudio, type StudioProject } from "@/lib/nomadguard/store";
+import { ensureMediaSession } from "@/lib/nomadguard/media-session";
 
 type AccountValue = {
   user: User | null;
@@ -48,6 +49,7 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!user) return;
+    void ensureMediaSession();
     const db = firebaseDatabase();
     if (!db) return;
     let cancelled = false;

@@ -7,14 +7,8 @@ import {
   type MediaJob,
 } from "../media-storyboard";
 
-export class MediaError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
+export { MediaError } from "../media-error.ts";
+import { MediaError } from "../media-error.ts";
 
 export function mediaConfig() {
   const base = process.env.MEDIA_API_BASE_URL;
@@ -33,6 +27,24 @@ export function mediaConfig() {
     url.hash
   ) {
     throw new MediaError(503, "The Mac media server URL is invalid.");
+  }
+  // Production (Vercel) must never fall back to a MacBook loopback address:
+  // it is unreachable there and silently hides misconfiguration. Local dev
+  // (no VERCEL_ENV) keeps using http://127.0.0.1:7865.
+  const vercelEnv = process.env.VERCEL_ENV;
+  const isDeployed = vercelEnv === "production" || vercelEnv === "preview";
+  const loopbackHosts = ["localhost", "127.0.0.1", "[::1]"];
+  if (isDeployed && loopbackHosts.includes(url.hostname)) {
+    throw new MediaError(
+      503,
+      "MEDIA_API_BASE_URL points at a loopback address in production. Set it to the remote HTTPS inference hostname (Cloudflare Tunnel) — see REMOTE_INFERENCE.md.",
+    );
+  }
+  if (isDeployed && url.protocol !== "https:") {
+    throw new MediaError(
+      503,
+      "MEDIA_API_BASE_URL must use HTTPS in production (remote inference hostname).",
+    );
   }
   if (
     [process.env.IMAGE_PROVIDER, process.env.VIDEO_PROVIDER].some(
@@ -58,6 +70,9 @@ export function mediaConfig() {
   return {
     base: url.href.replace(/\/$/, ""),
     token,
+    cfAccessClientId: process.env.CF_ACCESS_CLIENT_ID?.trim() || undefined,
+    cfAccessClientSecret:
+      process.env.CF_ACCESS_CLIENT_SECRET?.trim() || undefined,
     streaming: process.env.MEDIA_STREAMING_ENABLED === "true",
   };
 }
@@ -66,9 +81,16 @@ export async function macRequest(
   path: string,
   init: RequestInit = {},
 ): Promise<Response> {
-  const { base, token } = mediaConfig();
+  const { base, token, cfAccessClientId, cfAccessClientSecret } =
+    mediaConfig();
   const headers = new Headers(init.headers);
   headers.set("authorization", `Bearer ${token}`);
+  // Cloudflare Access service token for tunneled deployments (server env
+  // only; in production the tunnel rejects requests without it).
+  if (cfAccessClientId && cfAccessClientSecret) {
+    headers.set("CF-Access-Client-Id", cfAccessClientId);
+    headers.set("CF-Access-Client-Secret", cfAccessClientSecret);
+  }
   const response = await fetch(base + path, {
     ...init,
     headers,
