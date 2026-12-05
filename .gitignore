@@ -20,3 +20,6 @@ storage/
 
 # local editor settings
 .vscode/
+
+# local agent settings
+.claude/
