@@ -324,3 +324,29 @@ test("checkpoint resume picks the first incomplete stage and preserves completed
   assert.equal(nextIncompleteMediaStage(board, allPassed), "final");
   assert.equal(nextIncompleteMediaStage(board, {}, "run-1"), "final");
 });
+
+test("legacy media boards migrate traveler IDs to consistent char_N IDs with defaults", () => {
+  const legacy = storyboard() as unknown as Record<string, unknown>;
+  const scenes = legacy.scenes as Record<string, unknown>[];
+  const legacyPerson = { id: "traveler-01", description: "same traveler" };
+  scenes[0] = { ...scenes[0], characterRegistry: [legacyPerson] };
+  scenes[1] = { ...scenes[1], characterRegistry: [legacyPerson] };
+  delete scenes[2]!.characterRegistry;
+  const migrated = migrateMediaStoryboard(legacy, 16);
+  assert.ok(migrated);
+  assert.equal(migrated.scenes[0]!.characterRegistry[0]?.id, "char_01");
+  assert.equal(migrated.scenes[1]!.characterRegistry[0]?.id, "char_01");
+  assert.equal(
+    migrated.scenes[0]!.characterRegistry[0]?.description,
+    "same traveler",
+  );
+  assert.deepEqual(migrated.scenes[0]!.characterRegistry[0]?.appearance.hair, {
+    type: "",
+    style: "",
+  });
+  assert.deepEqual(migrated.scenes[2]!.characterRegistry, []);
+  // Undefined / malformed boards degrade to null, never throw.
+  assert.equal(migrateMediaStoryboard(undefined), null);
+  assert.equal(migrateMediaStoryboard(null), null);
+  assert.equal(migrateMediaStoryboard({ scenes: "nope" }), null);
+});

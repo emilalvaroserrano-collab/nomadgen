@@ -186,6 +186,50 @@ html.dark {
   color: var(--color-emerald);
 }
 
+/* The in-flight stage gets the same live treatment on its own row card, not
+   only in the summary headline above the rail. */
+.process-step[data-state="active"] .process-body {
+  position: relative;
+  isolation: isolate;
+  margin: -0.45rem -0.6rem -0.35rem;
+  padding: 0.45rem 0.6rem 0.35rem;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--color-emerald) 30%, var(--color-line));
+  border-radius: 0.9rem;
+  background: color-mix(in srgb, var(--color-emerald) 6%, var(--color-paper));
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-emerald) 18%, transparent);
+  animation: process-card-glow 2.4s ease-in-out infinite;
+}
+
+.process-step[data-state="active"] .process-body::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: linear-gradient(
+    100deg,
+    transparent 20%,
+    color-mix(in srgb, var(--color-emerald) 12%, transparent) 45%,
+    transparent 70%
+  );
+  transform: translateX(-120%);
+  animation: process-card-sheen 2.6s ease-in-out infinite;
+}
+
+.process-step[data-state="active"] .process-detail {
+  color: var(--color-ink);
+}
+
+@keyframes process-card-glow {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-emerald) 20%, transparent); }
+  50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-emerald) 10%, transparent); }
+}
+
+@keyframes process-card-sheen {
+  0% { transform: translateX(-120%); }
+  60%, 100% { transform: translateX(120%); }
+}
+
 .process-step[data-state="active"] .process-node::after {
   content: "";
   position: absolute;
@@ -261,6 +305,59 @@ html.dark {
 @keyframes process-sweep {
   0% { transform: translateX(-110%); }
   100% { transform: translateX(290%); }
+}
+
+/* The exact card currently being processed (scene, reference or run summary)
+   mirrors the live state instead of only the pipeline header showing it. */
+.scene-card[data-processing="true"] {
+  position: relative;
+  border-color: color-mix(in srgb, var(--color-emerald) 45%, var(--color-line));
+  background-image: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--color-emerald) 7%, transparent),
+    transparent 55%
+  );
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-emerald) 18%, transparent);
+  animation: process-card-glow 2.4s ease-in-out infinite;
+}
+
+.scene-card[data-processing="true"]::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  border-radius: inherit;
+  border: 1px solid color-mix(in srgb, var(--color-emerald) 45%, transparent);
+  animation: process-pulse 1.8s ease-out infinite;
+}
+
+.processing-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-emerald) 12%, var(--color-paper));
+  padding: 0.15rem 0.5rem;
+  font-size: 0.7rem;
+  font-weight: 500;
+  color: var(--color-emerald);
+}
+
+.processing-track {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--color-paper-deep);
+}
+
+.processing-track > span {
+  display: block;
+  width: 38%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-emerald);
+  transition: width 400ms ease;
+  animation: process-sweep 1.6s ease-in-out infinite;
 }
 
 .thinking-dots::after {

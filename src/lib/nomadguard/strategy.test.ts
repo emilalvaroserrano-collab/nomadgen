@@ -5,6 +5,7 @@ import {
   composeCommercialVideoPrompt,
   extractJson,
   identityLine,
+  normalizePersistedStoryboard,
   normalizePlan,
   normalizeStoryboard,
 } from "./strategy.ts";
@@ -144,4 +145,50 @@ test("commercial prompt composition tolerates a storyboard without a character r
   const video = composeCommercialVideoPrompt(board);
   assert.match(video, /IDENTITY LOCK/);
   assert.match(video, /one specific traveler/);
+});
+
+test("legacy persisted storyboard without characterRegistry is repaired, not crashed on", () => {
+  const legacy = {
+    title: "Legacy",
+    duration: 3,
+    aspectRatio: "9:16",
+    visualStyle: "v",
+    narration: "n",
+    scenes: [
+      {
+        id: "scene-01", start: 0, end: 3, duration: 3, purpose: "hook",
+        description: "d", camera: "c", lighting: "l", environment: "e",
+        characterAction: "a", imagePrompt: "p", videoPrompt: "v",
+        negativePrompt: "", voiceover: "", onScreenText: "",
+        soundEffects: [], transition: "cut",
+      },
+    ],
+  };
+  const repaired = normalizePersistedStoryboard(legacy);
+  assert.ok(repaired);
+  assert.deepEqual(repaired.characterRegistry, []);
+  assert.deepEqual(repaired.continuityRules, []);
+  assert.equal(repaired.scenes.length, 1);
+  // Partial registry entries survive with defaults applied.
+  const partial = normalizePersistedStoryboard({
+    ...legacy,
+    characterRegistry: [{ description: "same traveler" }],
+    continuityRules: ["same coat"],
+  });
+  assert.deepEqual(partial?.characterRegistry, [
+    { id: "traveler-01", description: "same traveler" },
+  ]);
+  assert.deepEqual(partial?.continuityRules, ["same coat"]);
+  // Non-object payloads degrade to null instead of throwing.
+  assert.equal(normalizePersistedStoryboard(undefined), null);
+  assert.equal(normalizePersistedStoryboard("nope"), null);
+});
+
+test("normalizeStoryboard defaults missing characterRegistry instead of rejecting the plan", () => {
+  const withoutRegistry = { ...demoStory } as Record<string, unknown>;
+  delete withoutRegistry.characterRegistry;
+  delete withoutRegistry.continuityRules;
+  const normalized = normalizeStoryboard(withoutRegistry);
+  assert.deepEqual(normalized.characterRegistry, []);
+  assert.deepEqual(normalized.continuityRules, []);
 });

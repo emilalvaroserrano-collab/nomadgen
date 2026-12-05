@@ -16,7 +16,7 @@
     "preview:stop": "node scripts/preview.mjs stop",
     "typecheck": "tsc --noEmit",
     "check:auth": "node scripts/check-auth-invariant.mjs",
-    "test": "node --experimental-strip-types --test src/lib/app-data/app-data.test.ts src/lib/app-data/readiness-schedule.test.ts src/lib/auth/gate-identity.test.ts src/lib/auth/sign-in-gate.test.ts src/lib/preview-path-prefix.test.ts src/lib/nomadguard/strategy.test.ts src/lib/nomadguard/local-planner.test.ts src/lib/nomadguard/planning.test.ts src/lib/nomadguard/media-storyboard.test.ts src/lib/nomadguard/media-end-card.test.ts src/lib/nomadguard/jobs.test.ts src/lib/nomadguard/qa.test.ts src/lib/nomadguard/providers/providers.test.ts src/lib/nomadguard/providers/opencode.test.ts src/lib/nomadguard/providers/phosphene.server.test.ts src/lib/nomadguard/provider-registry.test.ts src/lib/nomadguard/media-access.test.ts",
+    "test": "node --experimental-strip-types --test src/lib/app-data/app-data.test.ts src/lib/app-data/readiness-schedule.test.ts src/lib/auth/gate-identity.test.ts src/lib/auth/sign-in-gate.test.ts src/lib/preview-path-prefix.test.ts src/lib/nomadguard/strategy.test.ts src/lib/nomadguard/local-planner.test.ts src/lib/nomadguard/planning.test.ts src/lib/nomadguard/media-storyboard.test.ts src/lib/nomadguard/media-end-card.test.ts src/lib/nomadguard/jobs.test.ts src/lib/nomadguard/qa.test.ts src/lib/nomadguard/providers/providers.test.ts src/lib/nomadguard/providers/opencode.test.ts src/lib/nomadguard/providers/phosphene.server.test.ts src/lib/nomadguard/provider-registry.test.ts src/lib/nomadguard/media-access.test.ts src/lib/nomadguard/store.test.ts",
     "test:platform": "node --test 'scripts/**/*.test.mjs'",
     "lint": "eslint .",
     "format": "prettier --write ."

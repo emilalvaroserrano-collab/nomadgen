@@ -290,6 +290,11 @@ export function StudioView({ model, onRequestMediaStoryboard }: {
 
   const selectedAngle = model.strategy?.angles.find((angle) => angle.id === selected) ?? model.strategy?.angles[0];
   const error = localError || model.error;
+  // Defensive defaults: persisted/Firebase storyboards predating
+  // characterRegistry (or partially synced) must never crash the studio.
+  const storyboardCharacters = model.storyboard?.characterRegistry ?? [];
+  const storyboardContinuityRules = model.storyboard?.continuityRules ?? [];
+  const storyboardScenes = model.storyboard?.scenes ?? [];
   // The vertical film preview stays hidden until video generation has started
   // (cloud render submitted, a Mac media run is generating, or a finished
   // video exists — the demo project always has one). It then lives at the
@@ -455,13 +460,13 @@ export function StudioView({ model, onRequestMediaStoryboard }: {
               {model.storyboard.title}. {model.storyboard.duration}s · {model.storyboard.aspectRatio} ·{" "}
               {model.storyboard.visualStyle}
             </p>
-            {model.storyboard.characterRegistry.length > 0 && (
+            {storyboardCharacters.length > 0 && (
               <div className="space-y-2">
                 <p className="text-xs font-medium tracking-wide text-emerald">
-                  Characters ({model.storyboard.characterRegistry.length})
+                  Characters ({storyboardCharacters.length})
                 </p>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  {model.storyboard.characterRegistry.map((person) => (
+                  {storyboardCharacters.map((person) => (
                     <article
                       key={person.id}
                       className="space-y-1 rounded-card border border-line bg-mist p-3"
@@ -471,9 +476,9 @@ export function StudioView({ model, onRequestMediaStoryboard }: {
                     </article>
                   ))}
                 </div>
-                {model.storyboard.continuityRules.length > 0 && (
+                {storyboardContinuityRules.length > 0 && (
                   <ul className="list-disc space-y-1 pl-4 text-muted">
-                    {model.storyboard.continuityRules.map((rule) => (
+                    {storyboardContinuityRules.map((rule) => (
                       <li key={rule}>{rule}</li>
                     ))}
                   </ul>
@@ -481,7 +486,7 @@ export function StudioView({ model, onRequestMediaStoryboard }: {
               </div>
             )}
             <div className="grid gap-3">
-              {model.storyboard.scenes.map((scene, index) => (
+              {storyboardScenes.map((scene, index) => (
                 <article key={scene.id} className="overflow-hidden rounded-card border border-line bg-mist">
                   <div className="grid gap-3 sm:grid-cols-[7.5rem_minmax(0,1fr)]">
                     {scene.still ? (

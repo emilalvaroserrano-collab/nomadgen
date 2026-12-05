@@ -15,7 +15,11 @@ import {
   signUpWithEmail,
 } from "@/lib/firebase";
 import { saveCartesiaKey, saveGeminiKey, saveHiggsfieldKey, saveOllamaKey, saveXaiKey } from "@/lib/nomadguard/api";
-import { useStudio, type StudioProject } from "@/lib/nomadguard/store";
+import {
+  normalizeStudioProject,
+  useStudio,
+  type StudioProject,
+} from "@/lib/nomadguard/store";
 import { ensureMediaSession } from "@/lib/nomadguard/media-session";
 
 type AccountValue = {
@@ -71,7 +75,15 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
     const db = firebaseDatabase();
     if (!db) return;
     return onValue(ref(db, `users/${user.uid}/projects`), (snapshot) => {
-      const remote = (snapshot.val() ?? {}) as Record<string, StudioProject>;
+      // Firebase records bypass the localStorage persist migrator, so repair
+      // legacy/partial storyboards here too (missing characterRegistry etc).
+      const rawRemote = (snapshot.val() ?? {}) as Record<string, StudioProject>;
+      const remote: Record<string, StudioProject> = Object.fromEntries(
+        Object.entries(rawRemote).map(([id, project]) => [
+          id,
+          normalizeStudioProject(project),
+        ]),
+      );
       if (cloudWritesInFlight() > 0) {
         useStudio.setState((state) => ({ projects: { ...remote, ...state.projects } }));
         return;

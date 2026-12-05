@@ -408,11 +408,113 @@ export function createDefaultMediaStoryboard(
   });
 }
 
+/**
+ * Repair character registries on a persisted media board before schema
+ * validation: missing registries become [], missing appearance fields get
+ * schema defaults, and legacy IDs (`traveler-01`) are remapped to
+ * consistent `char_NN` IDs across all scenes (same person, same new ID).
+ */
+export function normalizeMediaCharacterRegistries(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const board = value as Record<string, unknown>;
+  if (!Array.isArray(board.scenes)) return value;
+  const strList = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((item): item is string => typeof item === "string") : [];
+  const asRecord = (v: unknown): Record<string, unknown> =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : {};
+  const used = new Set<string>();
+  for (const scene of board.scenes) {
+    const registry = asRecord(scene).characterRegistry;
+    if (!Array.isArray(registry)) continue;
+    for (const person of registry) {
+      const id = asRecord(person).id;
+      if (typeof id === "string" && /^char_[0-9]+$/.test(id)) used.add(id);
+    }
+  }
+  let counter = 1;
+  const nextId = () => {
+    while (used.has(`char_${String(counter).padStart(2, "0")}`)) counter++;
+    const id = `char_${String(counter++).padStart(2, "0")}`;
+    used.add(id);
+    return id;
+  };
+  const idMap = new Map<string, string>();
+  const mapId = (raw: unknown): string => {
+    if (typeof raw === "string" && /^char_[0-9]+$/.test(raw)) return raw;
+    const key = typeof raw === "string" && raw ? raw : "";
+    if (!idMap.has(key)) idMap.set(key, nextId());
+    return idMap.get(key)!;
+  };
+  const scenes = board.scenes.map((scene) => {
+    if (!scene || typeof scene !== "object" || Array.isArray(scene)) return scene;
+    const record = scene as Record<string, unknown>;
+    const registry = Array.isArray(record.characterRegistry)
+      ? record.characterRegistry
+      : [];
+    return {
+      ...record,
+      characterRegistry: registry.map((person) => {
+        const o = asRecord(person);
+        const appearance = asRecord(o.appearance);
+        const hair = asRecord(appearance.hair);
+        const features = asRecord(appearance.features);
+        const clothing = asRecord(appearance.clothing);
+        const gender = appearance.gender;
+        const nonBlank = (v: unknown) =>
+          typeof v === "string" && v.trim() ? v.trim() : "";
+        return {
+          id: mapId(o.id),
+          // content fields require min(1): repair blanks with defaults
+          // instead of failing the whole board parse.
+          name: nonBlank(o.name) || "Traveler",
+          description: nonBlank(o.description) || "Traveler character",
+          ageRange: nonBlank(o.ageRange) || "Unspecified",
+          demographics: strList(o.demographics).filter((item) => item.trim()),
+          appearance: {
+            ...(gender === "male" || gender === "female" || gender === "non-binary"
+              ? { gender }
+              : {}),
+            ...(typeof appearance.ageGroup === "string"
+              ? { ageGroup: appearance.ageGroup }
+              : {}),
+            hair: {
+              type: typeof hair.type === "string" ? hair.type : "",
+              style: typeof hair.style === "string" ? hair.style : "",
+            },
+            features: {
+              eyes: typeof features.eyes === "string" ? features.eyes : "",
+              skinTone:
+                typeof features.skinTone === "string" ? features.skinTone : "",
+            },
+            clothing: {
+              items: strList(clothing.items),
+              ...(typeof clothing.style === "string"
+                ? { style: clothing.style }
+                : {}),
+            },
+          },
+          signatureProps: strList(o.signatureProps).filter((item) =>
+            item.trim(),
+          ),
+          ...(typeof o.backgroundContext === "string"
+            ? { backgroundContext: o.backgroundContext }
+            : {}),
+        };
+      }),
+    };
+  });
+  return { ...board, scenes };
+}
+
 export function migrateMediaStoryboard(
   value: unknown,
   fallbackDuration = 16,
 ): MediaStoryboard | null {
-  const parsed = mediaStoryboardSchema.safeParse(value);
+  const parsed = mediaStoryboardSchema.safeParse(
+    normalizeMediaCharacterRegistries(value),
+  );
   if (parsed.success) return parsed.data;
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const legacy = value as Record<string, unknown>;
@@ -478,6 +580,9 @@ export function migrateMediaStoryboard(
       prompt: asText(old, "prompt", scene.prompt).slice(0, 2000),
       narration: asText(old, "narration", scene.narration).slice(0, 500),
       negative_prompt: negative.slice(0, 1000) || scene.negative_prompt,
+      ...(Array.isArray(old.characterRegistry)
+        ? { characterRegistry: old.characterRegistry }
+        : {}),
     };
   });
   const endCard = fresh.end_card
@@ -508,7 +613,9 @@ export function migrateMediaStoryboard(
     scenes,
     end_card: endCard,
   };
-  const result = mediaStoryboardSchema.safeParse(migrated);
+  const result = mediaStoryboardSchema.safeParse(
+    normalizeMediaCharacterRegistries(migrated),
+  );
   return result.success ? result.data : null;
 }
 

@@ -306,6 +306,7 @@ export function craftStillPrompt(
 
 export function composeCommercialVideoPrompt(board?: StoryboardInput): string {
   const beats = (board?.scenes ?? [])
+    .filter((scene) => Boolean(scene))
     .map(
       (scene) =>
         `${scene.start}–${scene.end}s (${scene.purpose}): ${scene.videoPrompt || scene.characterAction}`,
@@ -362,6 +363,83 @@ export function normalizeStoryboard(raw: unknown): StoryboardInput {
       ...scene,
       imagePrompt: craftStillPrompt(storyboard, scene),
     })),
+  };
+}
+
+/**
+ * Non-throwing repair for persisted storyboards (localStorage/Firebase
+ * records saved before `characterRegistry` existed, or partially synced).
+ * Guarantees the fields consumers dereference — `characterRegistry`,
+ * `continuityRules`, `scenes` — are always arrays. Returns null for
+ * non-object payloads so callers can drop the storyboard entirely.
+ */
+export function normalizePersistedStoryboard(
+  raw: unknown,
+): StoryboardInput | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const str = (v: unknown, fallback: string) =>
+    typeof v === "string" ? v : fallback;
+  const num = (v: unknown, fallback: number) =>
+    typeof v === "number" && Number.isFinite(v) ? v : fallback;
+  const strList = (v: unknown): string[] =>
+    Array.isArray(v)
+      ? v.filter((item): item is string => typeof item === "string")
+      : [];
+  const scenesRaw = Array.isArray(r.scenes) ? r.scenes : [];
+  const scenes = scenesRaw
+    .filter(
+      (scene): scene is Record<string, unknown> =>
+        Boolean(scene) && typeof scene === "object" && !Array.isArray(scene),
+    )
+    .map((scene, index) => ({
+      id: str(scene.id, `scene-${String(index + 1).padStart(2, "0")}`),
+      start: num(scene.start, 0),
+      end: num(scene.end, 0),
+      duration: num(scene.duration, 0),
+      purpose: str(scene.purpose, ""),
+      description: str(scene.description, ""),
+      camera: str(scene.camera, ""),
+      lighting: str(scene.lighting, ""),
+      environment: str(scene.environment, ""),
+      characterAction: str(scene.characterAction, ""),
+      imagePrompt: str(scene.imagePrompt, ""),
+      videoPrompt: str(scene.videoPrompt, ""),
+      negativePrompt: str(scene.negativePrompt, ""),
+      voiceover: str(scene.voiceover, ""),
+      onScreenText: str(scene.onScreenText, ""),
+      soundEffects: strList(scene.soundEffects),
+      transition: str(scene.transition, "cut"),
+      ...(typeof scene.still === "string" ? { still: scene.still } : {}),
+    }));
+  const registryRaw = Array.isArray(r.characterRegistry)
+    ? r.characterRegistry
+    : [];
+  const characterRegistry = registryRaw
+    .filter(
+      (person): person is Record<string, unknown> =>
+        Boolean(person) &&
+        typeof person === "object" &&
+        !Array.isArray(person),
+    )
+    .map((person, index) => ({
+      id:
+        str(person.id, "") ||
+        `traveler-${String(index + 1).padStart(2, "0")}`,
+      description: str(person.description, ""),
+    }));
+  const sceneDuration = scenes.reduce((total, scene) => total + scene.duration, 0);
+  const duration = num(r.duration, sceneDuration) || sceneDuration;
+  const aspect = str(r.aspectRatio, "9:16");
+  return {
+    title: str(r.title, "Untitled storyboard"),
+    duration,
+    aspectRatio: ["9:16", "16:9", "1:1"].includes(aspect) ? aspect : "9:16",
+    visualStyle: str(r.visualStyle, ""),
+    narration: str(r.narration, ""),
+    characterRegistry,
+    continuityRules: strList(r.continuityRules),
+    scenes,
   };
 }
 

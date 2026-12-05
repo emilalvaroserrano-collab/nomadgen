@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Loader2 } from "lucide-react";
 import {
   VIDEO_MODEL,
   H3_VIDEO_MODEL,
@@ -364,9 +365,11 @@ export function MediaStoryboardPanel({
     if (!scene) return;
     const blank: CharacterCharacter = {
       id: nextCharacterId(),
-      name: "",
-      description: "",
-      ageRange: "",
+      // Schema content fields require min(1); start from valid defaults the
+      // user then edits (blank strings would fail board validation on generate).
+      name: "New character",
+      description: "Describe this character",
+      ageRange: "Unspecified",
       demographics: [],
       appearance: {
         hair: { type: "", style: "" },
@@ -999,8 +1002,23 @@ export function MediaStoryboardPanel({
             )}
           </div>
 
-          <div className="space-y-3 rounded-card border border-line bg-mist p-3">
-            <p className="text-sm font-medium text-ink">Master reference image</p>
+          <div
+            className="scene-card space-y-3 rounded-card border border-line bg-mist p-3"
+            data-processing={
+              run?.status === "running" && run.stage === "image"
+                ? "true"
+                : undefined
+            }
+          >
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <p className="text-sm font-medium text-ink">Master reference image</p>
+              {run?.status === "running" && run.stage === "image" && (
+                <span className="processing-chip" role="status">
+                  <Loader2 className="size-3 animate-spin" aria-hidden />
+                  Rendering reference
+                </span>
+              )}
+            </div>
             {artifacts.image ? (
               <>
                 <img
@@ -1041,15 +1059,52 @@ export function MediaStoryboardPanel({
                   : undefined;
               const asset = artifacts[stage];
               const approved = asset?.qa?.passed === true;
+              const processing =
+                run?.status === "running" &&
+                (run.stage === stage || run.stage === referenceStage);
               return (
                 <article
-                  className="space-y-3 rounded-card border border-line bg-mist p-3"
+                  className="scene-card space-y-3 rounded-card border border-line bg-mist p-3"
+                  data-processing={processing ? "true" : undefined}
                   key={scene.id}
                 >
-                  <p className="text-sm font-medium text-ink">
-                    Scene {index + 1} · {scene.start}–{scene.end}s ·{" "}
-                    {scene.duration_seconds}s
-                  </p>
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <p className="text-sm font-medium text-ink">
+                      Scene {index + 1} · {scene.start}–{scene.end}s ·{" "}
+                      {scene.duration_seconds}s
+                    </p>
+                    {processing && (
+                      <span className="processing-chip" role="status">
+                        <Loader2 className="size-3 animate-spin" aria-hidden />
+                        {run.stage === referenceStage
+                          ? "Rendering reference"
+                          : "Rendering scene"}
+                      </span>
+                    )}
+                  </div>
+                  {processing && (
+                    <>
+                      <div className="processing-track" aria-hidden="true">
+                        <span
+                          style={
+                            typeof run.job?.progress === "number"
+                              ? {
+                                  width: `${Math.max(4, Math.min(100, run.job.progress))}%`,
+                                }
+                              : undefined
+                          }
+                        />
+                      </div>
+                      <p className="text-xs text-muted" role="status">
+                        {run.job?.status?.toLowerCase().replaceAll("_", " ") ??
+                          "preparing on the Mac"}
+                        {run.job?.current_step != null &&
+                        run.job?.total_steps != null
+                          ? ` · step ${run.job.current_step} of ${run.job.total_steps}`
+                          : ""}
+                      </p>
+                    </>
+                  )}
                   <label className="block text-sm font-medium">
                     Video model
                     <select
@@ -1400,7 +1455,8 @@ export function MediaStoryboardPanel({
             <div
               ref={runCardRef}
               role="status"
-              className="scroll-mt-24 space-y-1 rounded-card border border-line bg-mist p-3 text-sm text-muted"
+              className="scene-card scroll-mt-24 space-y-1 rounded-card border border-line bg-mist p-3 text-sm text-muted"
+              data-processing={run.status === "running" ? "true" : undefined}
             >
               <p>
                 {stageLabel(run.stage)} ·{" "}
@@ -1457,7 +1513,14 @@ export function MediaStoryboardPanel({
             </ol>
           )}
           {artifacts.final && (
-            <div className="space-y-3">
+            <div
+              className="scene-card space-y-3"
+              data-processing={
+                run?.status === "running" && run.stage === "final"
+                  ? "true"
+                  : undefined
+              }
+            >
               <p className="text-sm text-muted">
                 Final MP4 · {artifacts.final.duration}s ·{" "}
                 {artifacts.final.width} × {artifacts.final.height} ·{" "}

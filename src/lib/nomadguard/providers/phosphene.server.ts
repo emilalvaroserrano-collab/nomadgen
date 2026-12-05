@@ -66,13 +66,31 @@ async function phospheneRequest(path: string, init: RequestInit = {}) {
     headers.set("CF-Access-Client-Id", cfId);
     headers.set("CF-Access-Client-Secret", cfSecret);
   }
-  const response = await fetch(`${base}${path}`, {
-    ...init,
-    headers,
-    cache: "no-store",
-    redirect: "error",
-    signal: init.signal ?? AbortSignal.timeout(15_000),
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${base}${path}`, {
+      ...init,
+      headers,
+      cache: "no-store",
+      redirect: "error",
+      signal: init.signal ?? AbortSignal.timeout(15_000),
+    });
+  } catch (error) {
+    // User aborts propagate untouched; everything else is classified so
+    // callers/UI can distinguish offline vs timeout vs auth/HTTP failures.
+    if (init.signal?.aborted) throw error;
+    const timedOut =
+      error instanceof Error &&
+      (error.name === "AbortError" || error.name === "TimeoutError");
+    const detail =
+      error instanceof Error ? error.message : "connection failed";
+    throw new Error(
+      timedOut
+        ? `Phosphene timed out at ${path} (${base}) — the app may be busy starting; retry shortly.`
+        : `Phosphene unreachable (offline) at ${path} (${base}): ${detail}. Start the Phosphene app to use Hailuo H3; LTX/FLUX generation is unaffected.`,
+      { cause: error },
+    );
+  }
   if (!response.ok) {
     const text = await response.text();
     let message = text;
@@ -115,6 +133,11 @@ async function phospheneJson<T>(path: string, init?: RequestInit): Promise<T> {
 // and invalid payloads from a reachable service stay conservative instead.
 function isPhospheneNetworkError(error: unknown): boolean {
   if (error instanceof TypeError) return true;
+  if (
+    error instanceof Error &&
+    error.message.startsWith("Phosphene unreachable (offline)")
+  )
+    return true;
   const cause = (error as { cause?: { code?: string } } | null)?.cause;
   return cause?.code === "ECONNREFUSED" || cause?.code === "ENOTFOUND";
 }

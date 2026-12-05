@@ -56,8 +56,12 @@ export const storyboardSchema = z
     aspectRatio: z.string().min(1),
     visualStyle: z.string().min(1),
     narration: z.string().min(1),
-    characterRegistry: z.array(z.object({ id: z.string(), description: z.string() })),
-    continuityRules: z.array(z.string()),
+    // Defaulted: planners/LLMs and legacy records may omit these; absence
+    // must never crash consumers reading storyboard.characterRegistry.
+    characterRegistry: z
+      .array(z.object({ id: z.string(), description: z.string().default("") }))
+      .default([]),
+    continuityRules: z.array(z.string()).default([]),
     scenes: z.array(sceneSchema).min(1),
   })
   .refine(

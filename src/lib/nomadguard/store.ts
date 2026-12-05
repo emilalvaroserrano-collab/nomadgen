@@ -1,14 +1,15 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import { deleteProject, firebaseAuth, saveProject } from "@/lib/firebase";
+import { deleteProject, firebaseAuth, saveProject } from "../firebase.ts";
 import type { CreativeStrategy, StrategyMetrics } from "./creative-strategy";
 import type {
   MediaArtifact,
   MediaLogEntry,
   MediaStage,
   MediaStoryboard,
-} from "./media-storyboard";
-import { migrateMediaStoryboard } from "./media-storyboard";
+} from "./media-storyboard.ts";
+import { migrateMediaStoryboard } from "./media-storyboard.ts";
+import { normalizePersistedStoryboard } from "./strategy.ts";
 import type { QaReport, Storyboard, Strategy } from "./types";
 
 export type StudioProject = {
@@ -51,6 +52,32 @@ function objectRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/**
+ * Repair one persisted project (localStorage rehydration or Firebase sync,
+ * which bypasses the persist migrator): clamp duration, normalize the
+ * media storyboard, and guarantee the legacy cloud storyboard always has
+ * `characterRegistry`/`continuityRules`/`scenes` arrays. Never throws —
+ * malformed storyboards degrade to null instead of crashing consumers.
+ */
+export function normalizeStudioProject(project: StudioProject): StudioProject {
+  const duration =
+    typeof project.duration === "number" &&
+    Number.isInteger(project.duration) &&
+    project.duration >= 1 &&
+    project.duration <= 60
+      ? project.duration
+      : 16;
+  const board = migrateMediaStoryboard(project.mediaStoryboard, duration);
+  return {
+    ...project,
+    duration,
+    storyboard: project.storyboard
+      ? normalizePersistedStoryboard(project.storyboard)
+      : null,
+    ...(board ? { mediaStoryboard: board } : {}),
+  };
+}
+
 function migrateStudioState(value: unknown): StudioState {
   const persisted = objectRecord(value) ?? {};
   const projectRecords = objectRecord(persisted.projects) ?? {};
@@ -58,17 +85,9 @@ function migrateStudioState(value: unknown): StudioState {
   for (const [id, value] of Object.entries(projectRecords)) {
     const source = objectRecord(value);
     if (!source || typeof source.id !== "string") continue;
-    const project = { ...source } as unknown as StudioProject;
-    const duration =
-      typeof source.duration === "number" &&
-      Number.isInteger(source.duration) &&
-      source.duration >= 1 &&
-      source.duration <= 60
-        ? source.duration
-        : 16;
-    const board = migrateMediaStoryboard(source.mediaStoryboard, duration);
-    if (board) project.mediaStoryboard = board;
-    projects[id] = project;
+    projects[id] = normalizeStudioProject(
+      { ...source } as unknown as StudioProject,
+    );
   }
   return { ...persisted, projects } as unknown as StudioState;
 }
