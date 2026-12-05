@@ -95,6 +95,7 @@ export type TechnicalQa = {
   duration: number | null;
   resolution: string | null;
   sourceResolution?: string | null;
+  sourceFrameRate?: number | null;
   upscaled?: boolean;
   aspectRatio: string | null;
   videoCodec: string | null;
@@ -129,7 +130,7 @@ export const DEFAULT_BRIEF: Brief = {
   brandFeel: ["Modern", "Premium", "Trustworthy", "Confident", "Photorealistic"],
   advertisingObjective: "Brand awareness",
   platforms: ["Instagram Reels", "TikTok"],
-  duration: 12,
+  duration: 16,
   aspectRatio: "9:16",
   resolution: "1080x1920",
   language: "English",
@@ -143,37 +144,37 @@ export const TEMPLATES: { id: string; label: string; prompt: string }[] = [
     id: "product",
     label: "Product commercial",
     prompt:
-      "Create a premium 12-second product commercial for NomadGuard. Show one traveler moving from a flight disruption to quiet confidence. Do not invent coverage amounts or guaranteed payouts.",
+      "Create a premium 16-second product commercial for NomadGuard. Show one traveler moving from a flight disruption to quiet confidence. Do not invent coverage amounts or guaranteed payouts.",
   },
   {
     id: "travel",
     label: "Travel advertisement",
     prompt:
-      "Create a premium 12-second advertisement for NomadGuard showing how travelers can feel confident when unexpected travel disruptions occur.",
+      "Create a premium 16-second advertisement for NomadGuard showing how travelers can feel confident when unexpected travel disruptions occur.",
   },
   {
     id: "ugc",
     label: "UGC advertisement",
     prompt:
-      "Create a 12-second vertical ad that feels like a polished creator film: a frequent traveler filming herself at the airport after a delay, then walking on with composure. Fictional brand NomadGuard. No coverage claims.",
+      "Create a 16-second vertical ad that feels like a polished creator film: a frequent traveler filming herself at the airport after a delay, then walking on with composure. Fictional brand NomadGuard. No coverage claims.",
   },
   {
     id: "cinematic",
     label: "Cinematic commercial",
     prompt:
-      "Create a cinematic 12-second NomadGuard commercial. Photoreal airport light, one consistent traveler, a short moment of tension, then forward motion and the line Travel with confidence.",
+      "Create a cinematic 16-second NomadGuard commercial. Photoreal airport light, one consistent traveler, a short moment of tension, then forward motion and the line Travel with confidence.",
   },
   {
     id: "awareness",
     label: "Brand awareness",
     prompt:
-      "Create a 12-second brand awareness film for the fictional travel-protection brand NomadGuard. Audience is frequent travelers 25 to 40. Core message: Travel with confidence.",
+      "Create a 16-second brand awareness film for the fictional travel-protection brand NomadGuard. Audience is frequent travelers 25 to 40. Core message: Travel with confidence.",
   },
   {
     id: "demo-product",
     label: "Product demonstration",
     prompt:
-      "Create a 12-second demonstration-style ad. A traveler checks a delay on her phone, steadies herself, and continues through the terminal. End on NomadGuard and Travel with confidence. No policy details.",
+      "Create a 16-second demonstration-style ad. A traveler checks a delay on her phone, steadies herself, and continues through the terminal. End on NomadGuard and Travel with confidence. No policy details.",
   },
 ];
 

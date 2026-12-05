@@ -6,12 +6,107 @@ import { clearCartesiaKey, clearGeminiKey, clearHiggsfieldKey, clearOllamaKey, c
 import { INTEGRATION_MODELS } from "@/lib/nomadguard/models";
 import { ExtraVideoKeys } from "@/components/extra-video-keys";
 import { useAccount } from "@/lib/nomadguard/session";
+import {
+  BUILT_IN_DEFAULTS,
+  listProviders,
+  resolveProviderConfig,
+  type ProviderKind,
+} from "@/lib/nomadguard/provider-registry";
 
 export const Route = createFileRoute("/settings")({ component: SettingsPage });
 
 type Status = Awaited<ReturnType<typeof getStudioStatus>>;
 type LiveModelProvider = "xai";
 type ModelProvider = keyof typeof INTEGRATION_MODELS;
+
+type MacMediaInfo = {
+  models: { id: string; available: boolean }[];
+  phosphene?: { available: boolean; gpu_busy: boolean; error: string | null };
+  preset: string;
+};
+
+/**
+ * P2/P3: independent LLM/image/video provider registry with live Mac
+ * discovery. Built-in defaults (OpenCode gateway + MacBook engine) are
+ * shown with their resolved source; the Mac media API is loopback-only, so
+ * availability is reported honestly as unavailable from hosted domains.
+ * No credentials transit this section — keys stay in the sections above
+ * (httpOnly cookies / Firebase integrations, server-side env fallback).
+ */
+function MacMediaProviders() {
+  const [info, setInfo] = useState<MacMediaInfo | null>(null);
+  const [infoError, setInfoError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let stopped = false;
+    fetch("/api/media/info", { cache: "no-store" })
+      .then((response) =>
+        response.ok ? response.json() : Promise.reject(new Error(String(response.status))),
+      )
+      .then((next: MacMediaInfo) => {
+        if (!stopped) setInfo(next);
+      })
+      .catch(() => {
+        if (!stopped)
+          setInfoError(
+            "Local Mac media API unavailable from this host (loopback-only). Server env: MEDIA_API_BASE_URL / PHOSPHENE_API_BASE_URL.",
+          );
+      });
+    return () => {
+      stopped = true;
+    };
+  }, []);
+
+  function availability(providerId: string): string {
+    if (providerId === "opencode-gateway") return "Configured server-side (OPENCODE_*)";
+    if (providerId !== "mac-flux" && providerId !== "mac-ltx" && providerId !== "mac-h3")
+      return "Cloud — explicit key required";
+    if (!info) return infoError ?? "Checking…";
+    if (providerId === "mac-h3")
+      return info.phosphene?.available
+        ? "Available"
+        : `Unavailable — ${info.phosphene?.error ?? "not configured"}`;
+    const model = info.models.find(
+      (entry) =>
+        entry.id ===
+        (providerId === "mac-flux" ? "flux2-klein-4b-mflux-q8" : "ltx-2.5-q4"),
+    );
+    return model?.available ? "Available (portrait preset: " + info.preset + ")" : "Unavailable";
+  }
+
+  return (
+    <section className="rounded-card border border-line bg-mist p-4 text-sm">
+      <h2 className="font-medium">LLM, image &amp; video providers</h2>
+      <p className="mt-1 text-xs text-muted">
+        Resolution: your saved account config → server environment → built-in
+        defaults. Paid cloud providers are never substituted silently.
+      </p>
+      <div className="mt-3 space-y-4">
+        {(["llm", "image", "video"] as ProviderKind[]).map((kind) => (
+          <div key={kind}>
+            <p className="text-xs font-medium tracking-wide text-emerald">
+              {kind === "llm" ? "LLM" : kind === "image" ? "Image" : "Video"} —
+              default: {BUILT_IN_DEFAULTS[kind]} (
+              {resolveProviderConfig(kind).source})
+            </p>
+            <ul className="mt-1 space-y-1 text-muted">
+              {listProviders(kind).map((entry) => (
+                <li key={entry.id} className="flex flex-wrap items-baseline justify-between gap-2">
+                  <span>
+                    <span className="text-ink">{entry.label}</span>
+                    {entry.modelId ? ` · ${entry.modelId}` : ""}
+                    {entry.paid ? " · paid, explicit key required" : ""}
+                  </span>
+                  <span className="text-xs">{availability(entry.id)}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
 
 function SettingsPage() {
   const [status, setStatus] = useState<Status | null>(null);
@@ -120,7 +215,7 @@ function SettingsPage() {
 
   return (
     <Shell>
-      <main className="mx-auto max-w-3xl space-y-4 px-6 py-6 sm:py-10">
+      <main className="mx-auto max-w-3xl space-y-4 px-4 py-6 sm:py-10">
         <h1 className="text-3xl text-ink sm:text-4xl">Server settings</h1>
         <p className="text-muted">
           Provider keys are saved in a secure browser cookie and to your Firebase account when signed in. Model lists refresh from provider APIs when available; other providers show a known-model catalog.
@@ -739,6 +834,8 @@ function SettingsPage() {
           </form>
           {cartesiaNote && <p className="mt-3 text-sm">{cartesiaNote}</p>}
         </section>
+
+        <MacMediaProviders />
 
         <section className="rounded-card border border-line bg-mist p-4 text-sm">
           <h2 className="font-medium">Workflow defaults</h2>

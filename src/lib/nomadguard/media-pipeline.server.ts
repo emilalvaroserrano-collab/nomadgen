@@ -8,7 +8,10 @@ import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { endCardPixels } from "./media-end-card.ts";
+import { runMediaSceneVisualQa } from "./api";
 import {
+  LTX_VIDEO_SIZE,
   VIDEO_MODEL,
   VIDEO_SIZE,
   H3_VIDEO_MODEL,
@@ -19,7 +22,8 @@ import {
   type MediaArtifact,
   type MediaInfo,
   type MediaJob,
-  type MediaPreset,
+  type MediaLogEntry,
+  type MediaSceneQa,
   type MediaRun,
   type MediaStage,
   type MediaStoryboard,
@@ -48,25 +52,67 @@ import {
 
 const exec = promisify(execFile);
 const active = new Set(["running", "cancelling"]);
-const stillStages = ["image", "scene_01", "scene_02"] as const;
-const stageSchema = z.enum([...stillStages, "final"]);
+const stageSchema = z
+  .string()
+  .regex(/^(image|final|scene_[0-9]{2}|reference_scene_[0-9]{2})$/)
+  .transform((stage) => stage as MediaStage);
 const assetKind = z.enum(["image", "video", "clip", "film"]);
 const portraitFilter =
   `scale=${VIDEO_SIZE.width}:${VIDEO_SIZE.height}:force_original_aspect_ratio=increase,` +
   `crop=${VIDEO_SIZE.width}:${VIDEO_SIZE.height},fps=${VIDEO_SIZE.fps},setsar=1`;
 type AssetKind = z.infer<typeof assetKind>;
 
-export const generationRequest = z.object({
-  id: z.uuid(),
-  stage: stageSchema,
-  storyboard: mediaStoryboardSchema,
-  reference: z
-    .object({
-      jobId: mediaReferenceJobIdSchema,
-      url: z.string().max(500),
-    })
-    .optional(),
+const approvedSceneSchema = z.object({
+  jobId: mediaReferenceJobIdSchema,
+  url: z.string().max(500),
+  qa: z.object({ passed: z.literal(true) }),
 });
+
+export const generationRequest = z
+  .object({
+    id: z.uuid(),
+    stage: stageSchema,
+    storyboard: mediaStoryboardSchema,
+    reference: z
+      .object({
+        jobId: mediaReferenceJobIdSchema,
+        url: z.string().max(500),
+      })
+      .optional(),
+    approvedScenes: z.record(z.string(), approvedSceneSchema).optional(),
+  })
+  .superRefine((request, context) => {
+    const sceneId =
+      request.stage === "image"
+        ? request.storyboard.scenes[0]?.id
+        : request.stage.startsWith("reference_")
+          ? request.stage.slice("reference_".length)
+          : request.stage.startsWith("scene_")
+            ? request.stage
+            : null;
+    if (
+      sceneId &&
+      !request.storyboard.scenes.some((scene) => scene.id === sceneId)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["stage"],
+        message: `Scene ${sceneId} is not in this storyboard.`,
+      });
+    }
+    if (request.stage === "final") {
+      for (const scene of request.storyboard.scenes) {
+        if (!request.approvedScenes?.[scene.id]) {
+          context.addIssue({
+            code: "custom",
+            path: ["approvedScenes", scene.id],
+            message:
+              "Every scene must be visually reviewed and approved before export.",
+          });
+        }
+      }
+    }
+  });
 
 type GenerationInput = z.infer<typeof generationRequest>;
 type Running = {
@@ -84,6 +130,23 @@ const runs = (globals.nomadMediaRuns ??= new Map<string, Running>());
 function publish(run: Running, update: Partial<MediaRun>) {
   run.state = { ...run.state, ...update };
   for (const listener of run.listeners) listener(run.state);
+}
+
+function addMediaLog(
+  run: Running,
+  stage: MediaStage,
+  event: MediaLogEntry["event"],
+  message: string,
+  sceneId?: string,
+) {
+  const entry: MediaLogEntry = {
+    at: new Date().toISOString(),
+    stage,
+    ...(sceneId ? { sceneId } : {}),
+    event,
+    message,
+  };
+  publish(run, { logs: [...run.state.logs, entry] });
 }
 
 export function findMediaRun(id: string): Running {
@@ -317,21 +380,56 @@ async function submitMacJob(
 }
 
 function continuousPrompt(board: MediaStoryboard, prompt: string) {
-  return `${prompt}\nCharacter: ${board.character_identity}\nEnvironment and style: ${board.visual_style}\nAvoid: ${board.negative_prompt}`;
+  return `${prompt}\nCharacter: ${board.character_identity}\nVisual style: ${board.visual_style}`;
+}
+
+function scenePrompt(
+  board: MediaStoryboard,
+  scene: MediaStoryboard["scenes"][number],
+  continuation = false,
+) {
+  const action = continuation
+    ? "Continue naturally from the provided final frame. Complete only the remaining movement without restarting the action."
+    : scene.prompt;
+  return [
+    action,
+    `Camera: ${scene.camera}`,
+    `Environment: ${scene.environment}`,
+    `Composition: ${scene.composition}`,
+    `Character consistency: ${board.character_identity}. ${scene.consistency}`,
+    `Visual style: ${board.visual_style}`,
+    "Natural real-time motion at normal speed: no slow motion, no speed ramping, no frozen or looping poses, and no repeated identical actions within the clip.",
+    `Avoid: ${scene.negative_prompt}`,
+    scene.sound_effects.length
+      ? `Synchronized sound effects: ${scene.sound_effects.join("; ")}`
+      : "",
+    scene.narration ? `Narration: ${scene.narration}` : "",
+    continuation
+      ? "Preserve the exact character, wardrobe, environment, lens, lighting, motion direction and visual style."
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 async function generateImage(
   run: Running,
   board: MediaStoryboard,
+  scene: MediaStoryboard["scenes"][number],
   directory: string,
   apiModel: string,
 ): Promise<MediaArtifact> {
   await assertPhospheneIdle(run.signal.signal);
   const job = await submitMacJob(run, "image", "/v1/images/generations", {
-    ...board.reference_image,
+    width: 768,
+    height: 1344,
+    steps: 4,
     model: apiModel,
-    prompt: continuousPrompt(board, board.reference_image.prompt),
-    idempotency_key: `${run.state.id}-image`,
+    prompt: continuousPrompt(
+      board,
+      `${scene.reference_prompt}\nCamera: ${scene.camera}\nEnvironment: ${scene.environment}\nComposition: ${scene.composition}\nCharacter consistency: ${scene.consistency}`,
+    ),
+    idempotency_key: `${run.state.id}-${scene.id}-reference`,
   });
   const response = await macRequest(jobPath("image", job.id) + "/download");
   if (!response.headers.get("content-type")?.startsWith("image/")) {
@@ -359,12 +457,9 @@ async function generateImage(
       streams?: { width?: number; height?: number }[];
     }
   ).streams?.[0];
-  if (
-    stream?.width !== board.reference_image.width ||
-    stream?.height !== board.reference_image.height
-  ) {
+  if (stream?.width !== 768 || stream?.height !== 1344) {
     throw new Error(
-      `${job.id} produced ${stream?.width ?? "unknown"}×${stream?.height ?? "unknown"}; expected ${board.reference_image.width}×${board.reference_image.height}.`,
+      `${job.id} produced ${stream?.width ?? "unknown"}×${stream?.height ?? "unknown"}; expected 768×1344.`,
     );
   }
   const url = assetUrl("image", job.id);
@@ -375,17 +470,22 @@ async function generateImage(
     elapsedSeconds: job.elapsed_seconds ?? null,
     width: stream.width,
     height: stream.height,
+    sceneId: scene.id,
   };
 }
 
-async function probe(path: string, signal: AbortSignal) {
+async function probe(
+  path: string,
+  signal: AbortSignal,
+  requirePortrait = true,
+) {
   const { stdout } = await exec(
     "ffprobe",
     [
       "-v",
       "error",
       "-show_entries",
-      "stream=codec_type,width,height,codec_name,pix_fmt,sample_aspect_ratio:format=duration",
+      "stream=codec_type,width,height,codec_name,pix_fmt,sample_aspect_ratio,avg_frame_rate,r_frame_rate:format=duration",
       "-of",
       "json",
       path,
@@ -397,12 +497,20 @@ async function probe(path: string, signal: AbortSignal) {
     (candidate: { codec_type?: string }) => candidate.codec_type === "video",
   );
   const duration = Number(data.format?.duration);
+  const rate = (value: string | undefined) => {
+    const [numerator, denominator] = (value ?? "").split("/").map(Number);
+    if (!numerator || !denominator) return null;
+    const result = numerator / denominator;
+    return Number.isFinite(result) && result > 0 ? result : null;
+  };
+  const frameRate = rate(stream?.avg_frame_rate) ?? rate(stream?.r_frame_rate);
   if (
     !stream ||
     !Number.isFinite(duration) ||
     duration <= 0 ||
-    stream.width * 16 !== stream.height * 9 ||
-    !["1:1", "N/A", undefined].includes(stream.sample_aspect_ratio)
+    (requirePortrait && stream.width * 16 !== stream.height * 9) ||
+    !["1:1", "N/A", undefined].includes(stream.sample_aspect_ratio) ||
+    frameRate === null
   ) {
     throw new Error("FFprobe found an invalid MP4 or a frame outside 9:16.");
   }
@@ -410,12 +518,44 @@ async function probe(path: string, signal: AbortSignal) {
     duration,
     width: Number(stream.width),
     height: Number(stream.height),
+    frameRate,
+    videoCodec: String(stream.codec_name ?? ""),
+    pixelFormat: String(stream.pix_fmt ?? ""),
     hasAudio:
       data.streams?.some(
         (candidate: { codec_type?: string }) =>
           candidate.codec_type === "audio",
       ) ?? false,
   };
+}
+
+async function inspectSceneSignals(path: string, signal: AbortSignal) {
+  const { stderr } = await exec(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "info",
+      "-xerror",
+      "-i",
+      path,
+      "-vf",
+      "blackdetect=d=0.05:pix_th=0.10,freezedetect=n=-50dB:d=0.5",
+      "-an",
+      "-f",
+      "null",
+      "-",
+    ],
+    { signal, timeout: 120_000 },
+  );
+  const blackDuration = [...stderr.matchAll(/black_duration:([\d.]+)/g)].reduce(
+    (total, match) => total + Number(match[1]),
+    0,
+  );
+  const frozenDuration = [
+    ...stderr.matchAll(/freeze_duration:([\d.]+)/g),
+  ].reduce((total, match) => total + Number(match[1]), 0);
+  return { blackDuration, frozenDuration };
 }
 
 async function lastFrame(
@@ -456,37 +596,193 @@ function localVideoId() {
   return `cmp_job_${randomUUID().replaceAll("-", "").slice(0, 8)}`;
 }
 
+async function loadSceneReference(
+  reference: MediaArtifact,
+  directory: string,
+  signal: AbortSignal,
+) {
+  if (reference.jobId.startsWith("img_job_")) {
+    return (
+      await macRequest(jobPath("image", reference.jobId) + "/download", {
+        signal,
+      })
+    ).blob();
+  }
+  return lastFrame(reference.jobId, directory, signal, "film");
+}
+
+async function prepareScene(
+  source: string,
+  assetId: string,
+  scene: MediaStoryboard["scenes"][number],
+  signal: AbortSignal,
+) {
+  const sceneFile = assetFile("film", assetId);
+  const frameCount = Math.round(scene.duration_seconds * VIDEO_SIZE.fps);
+  await exec(
+    "ffmpeg",
+    [
+      "-v",
+      "error",
+      "-xerror",
+      "-y",
+      "-i",
+      source,
+      "-t",
+      String(scene.duration_seconds),
+      "-map",
+      "0:v:0",
+      "-map",
+      "0:a:0?",
+      "-vf",
+      portraitFilter,
+      "-frames:v",
+      String(frameCount),
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "aac",
+      "-ac",
+      "2",
+      "-ar",
+      "48000",
+      "-movflags",
+      "+faststart",
+      sceneFile,
+    ],
+    { signal, timeout: 120_000 },
+  );
+  const checked = await probe(sceneFile, signal);
+  const signals = await inspectSceneSignals(sceneFile, signal);
+  const failures: string[] = [];
+  if (Math.abs(checked.duration - scene.duration_seconds) > 0.02) {
+    failures.push(
+      `Duration ${checked.duration.toFixed(3)}s does not match ${scene.duration_seconds}s.`,
+    );
+  }
+  if (
+    checked.width !== VIDEO_SIZE.width ||
+    checked.height !== VIDEO_SIZE.height
+  ) {
+    failures.push(
+      `Export is ${checked.width}x${checked.height}, expected ${VIDEO_SIZE.width}x${VIDEO_SIZE.height}.`,
+    );
+  }
+  if (Math.abs(checked.frameRate - VIDEO_SIZE.fps) > 0.1) {
+    failures.push(
+      `Export is ${checked.frameRate}fps, expected ${VIDEO_SIZE.fps}fps.`,
+    );
+  }
+  if (signals.blackDuration > 0.05) {
+    failures.push(
+      `Black frames were detected for ${signals.blackDuration.toFixed(2)}s.`,
+    );
+  }
+  if (signals.frozenDuration > 0.5) {
+    failures.push(
+      `Frozen frames were detected for ${signals.frozenDuration.toFixed(2)}s.`,
+    );
+  }
+  if (failures.length) {
+    throw new Error(`Technical QA rejected ${scene.id}: ${failures.join(" ")}`);
+  }
+  return {
+    file: sceneFile,
+    ...checked,
+    sourceDuration: checked.duration,
+    blackDuration: signals.blackDuration,
+    frozenDuration: signals.frozenDuration,
+    technicalFailures: failures,
+  };
+}
+
+function sceneQa(
+  prepared: Awaited<ReturnType<typeof prepareScene>>,
+): MediaSceneQa {
+  return {
+    passed: false,
+    attempts: 1,
+    technical: {
+      duration: prepared.duration,
+      width: prepared.width,
+      height: prepared.height,
+      frameRate: prepared.frameRate,
+      blackDuration: prepared.blackDuration,
+      frozenDuration: prepared.frozenDuration,
+      failures: prepared.technicalFailures,
+    },
+    visual: {
+      passed: false,
+      model: "human-review",
+      issues: ["Awaiting visual review."],
+      notes: "",
+    },
+  };
+}
+
+async function visualQaFrames(
+  artifact: MediaArtifact,
+  scene: MediaStoryboard["scenes"][number],
+  directory: string,
+  signal: AbortSignal,
+) {
+  const times = [0.2, 0.5, 0.8];
+  const frames: string[] = [];
+  for (const [index, fraction] of times.entries()) {
+    const frame = join(directory, `${scene.id}-qa-${index + 1}.jpg`);
+    await exec(
+      "ffmpeg",
+      [
+        "-v",
+        "error",
+        "-xerror",
+        "-y",
+        "-ss",
+        (scene.duration_seconds * fraction).toFixed(3),
+        "-i",
+        assetFile("film", artifact.jobId),
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=768:-2",
+        "-q:v",
+        "3",
+        frame,
+      ],
+      { signal, timeout: 30_000 },
+    );
+    frames.push(
+      `data:image/jpeg;base64,${(await readFile(frame)).toString("base64")}`,
+    );
+  }
+  return frames;
+}
+
 async function generatePhospheneScene(
   run: Running,
   board: MediaStoryboard,
-  index: 0 | 1,
-  referenceJobId: string,
+  scene: MediaStoryboard["scenes"][number],
+  reference: MediaArtifact,
   directory: string,
+  partSeconds: number,
 ): Promise<MediaArtifact> {
   const signal = run.signal.signal;
-  const scene = board.segments[index];
-  const reference =
-    index === 0
-      ? await (
-          await macRequest(jobPath("image", referenceJobId) + "/download", {
-            signal,
-          })
-        ).blob()
-      : await lastFrame(referenceJobId, directory, signal, "film");
+  const image = await loadSceneReference(reference, directory, signal);
   const imagePath = await uploadPhospheneImage(
-    reference,
+    image,
     `${run.state.id}-${scene.id}-reference.png`,
     signal,
   );
-  const narration = `Narration: ${scene.narration}${index === 1 ? ` CTA: ${board.cta}` : ""}`;
-  const prompt = continuousPrompt(board, `${scene.prompt}\n${narration}`);
+  const prompt = scenePrompt(board, scene);
   if (prompt.length > 4000) {
     throw new MediaError(
       400,
       `The ${scene.id} Hailuo H3 prompt exceeds Phosphene's 4,000-character limit.`,
     );
   }
-  const jobId = await startH3Job({ prompt, imagePath, signal });
+  const jobId = await startH3Job({ prompt, imagePath, partSeconds, signal });
   publish(run, {
     job: {
       id: jobId,
@@ -511,128 +807,79 @@ async function generatePhospheneScene(
     signal,
   );
   const source = join(directory, `${localVideoId()}-source.mp4`);
-  await writeFile(
-    source,
-    await downloadPhospheneVideo(result.output_path!, signal),
-  );
-  const measured = await probe(source, signal);
+  const outputPath = result.output_path;
+  if (!outputPath) {
+    throw new Error(`Phosphene job ${jobId} has no output file.`);
+  }
+  await writeFile(source, await downloadPhospheneVideo(outputPath, signal));
+  const measured = await probe(source, signal, false);
   if (measured.duration < scene.duration_seconds) {
     throw new Error(
-      `Hailuo H3 returned ${measured.duration}s; at least ${scene.duration_seconds}s are needed for the 16-second export.`,
+      `Hailuo H3 returned ${measured.duration.toFixed(3)}s; ${scene.duration_seconds}s are required. No slow motion was applied.`,
     );
   }
   const assetId = localVideoId();
-  const sceneFile = assetFile("film", assetId);
-  await exec(
-    "ffmpeg",
-    [
-      "-v",
-      "error",
-      "-y",
-      "-i",
-      source,
-      "-t",
-      String(scene.duration_seconds),
-      "-map",
-      "0:v:0",
-      "-map",
-      "0:a:0?",
-      "-vf",
-      portraitFilter,
-      "-frames:v",
-      String(scene.duration_seconds * VIDEO_SIZE.fps),
-      "-c:v",
-      "libx264",
-      "-pix_fmt",
-      "yuv420p",
-      "-c:a",
-      "aac",
-      "-ac",
-      "2",
-      "-ar",
-      "48000",
-      "-movflags",
-      "+faststart",
-      sceneFile,
-    ],
-    { signal, timeout: 120_000 },
-  );
-  const checked = await probe(sceneFile, signal);
-  if (Math.abs(checked.duration - scene.duration_seconds) > 0.01)
-    throw new Error(`Prepared Hailuo H3 scene measured ${checked.duration}s.`);
+  const prepared = await prepareScene(source, assetId, scene, signal);
   const url = assetUrl("film", assetId);
   return {
     jobId: assetId,
+    sceneId: scene.id,
     providerJobId: jobId,
     url,
     sourceUrl: url,
     elapsedSeconds: result.elapsed_sec ?? null,
-    ...checked,
+    duration: prepared.duration,
+    width: prepared.width,
+    height: prepared.height,
+    frameRate: prepared.frameRate,
+    hasAudio: prepared.hasAudio,
     sourceDuration: measured.duration,
-    referenceJobId,
-    hasAudio: checked.hasAudio,
+    referenceJobId: reference.jobId,
+    sourceWidth: measured.width,
+    sourceHeight: measured.height,
+    sourceFrameRate: measured.frameRate,
+    upscaled:
+      VIDEO_SIZE.width > measured.width || VIDEO_SIZE.height > measured.height,
+    qa: sceneQa(prepared),
   };
 }
 
-async function generateScene(
+async function generateMacScene(
   run: Running,
   board: MediaStoryboard,
-  index: 0 | 1,
-  referenceJobId: string,
+  scene: MediaStoryboard["scenes"][number],
+  sceneReference: MediaArtifact,
   directory: string,
-  preset: Exclude<MediaPreset, "disabled">,
 ): Promise<MediaArtifact> {
   const signal = run.signal.signal;
-  const scene = board.segments[index];
   await assertPhospheneIdle(signal);
-  if (scene.model === H3_VIDEO_MODEL) {
-    return generatePhospheneScene(run, board, index, referenceJobId, directory);
-  }
   const clipIds: string[] = [];
   const clipFacts: Awaited<ReturnType<typeof probe>>[] = [];
   const elapsed: number[] = [];
   let totalDuration = 0;
   let firstReferenceAssetId = "";
-  let referenceId = referenceJobId;
-  let referenceKind: "image" | "clip" | "film" = index === 0 ? "image" : "film";
   const maxClipCount = 4;
 
-  while (totalDuration < scene.duration_seconds - 0.001) {
+  while (totalDuration < scene.duration_seconds - 1 / VIDEO_SIZE.fps) {
     const continuation = clipIds.length > 0;
-    if (continuation && preset === "native") {
-      throw new Error(
-        `The native 8-second request measured ${totalDuration.toFixed(3)}s. Native 8-second output is not supported; keep the multi-clip verification preset.`,
-      );
-    }
     if (clipIds.length >= maxClipCount) {
       throw new Error(
         `The Mac model produced ${totalDuration.toFixed(3)}s across ${maxClipCount} clips; ${scene.duration_seconds}s are required.`,
       );
     }
-    const reference =
-      referenceKind === "image"
-        ? await (
-            await macRequest(jobPath("image", referenceId) + "/download")
-          ).blob()
-        : await lastFrame(referenceId, directory, signal, referenceKind);
+    const reference = continuation
+      ? await lastFrame(clipIds.at(-1)!, directory, signal, "clip")
+      : await loadSceneReference(sceneReference, directory, signal);
     const referenceAssetId = await uploadMacImage(
       reference,
       `${run.state.id}-${scene.id}-${clipIds.length}-reference.png`,
     );
     if (!firstReferenceAssetId) firstReferenceAssetId = referenceAssetId;
-    const narration = continuation
-      ? "Continue the same shot from the provided final frame. Complete only the remaining movement; do not restart the action or add new narration."
-      : `Narration: ${scene.narration}${index === 1 ? ` CTA: ${board.cta}` : ""}`;
     const requestedSeconds = continuation
       ? (continuationRequestSeconds(scene.duration_seconds, totalDuration) ??
         scene.duration_seconds)
-      : preset === "native"
-        ? scene.duration_seconds
-        : scene.duration_seconds + 1;
-    const prompt = continuousPrompt(
-      board,
-      `${scene.prompt}\n${narration}${continuation ? "\nPreserve the exact character, wardrobe, environment, lens, lighting, motion direction and visual style." : ""}`,
-    );
+      : scene.duration_seconds;
+    const prompt = scenePrompt(board, scene, continuation);
     if (prompt.length > 4000) {
       throw new MediaError(
         400,
@@ -640,7 +887,7 @@ async function generateScene(
       );
     }
     const job = await submitMacJob(run, "video", "/v1/videos/generations", {
-      ...VIDEO_SIZE,
+      ...LTX_VIDEO_SIZE,
       model: scene.model,
       prompt,
       mode: "image-to-video",
@@ -649,24 +896,16 @@ async function generateScene(
       quality: "draft",
       idempotency_key: `${run.state.id}-${scene.id}-${clipIds.length}`,
     });
-    const source = join(directory, `${job.id}.mp4`);
+    const source = join(directory, `${job.id}-source.mp4`);
     await writeFile(
       source,
       Buffer.from(
         await (
-          await macRequest(jobPath("video", job.id) + "/download")
+          await macRequest(jobPath("video", job.id) + "/download", { signal })
         ).arrayBuffer(),
       ),
     );
-    const measured = await probe(source, signal);
-    if (
-      preset === "native" &&
-      Math.abs(measured.duration - scene.duration_seconds) > 0.01
-    ) {
-      throw new Error(
-        `The native eight-second request measured ${measured.duration}s. Use the verified trim preset.`,
-      );
-    }
+    const measured = await probe(source, signal, false);
     if (measured.duration <= 0)
       throw new Error(`${job.id} returned an empty video.`);
     const clip = assetFile("clip", job.id);
@@ -675,6 +914,7 @@ async function generateScene(
       [
         "-v",
         "error",
+        "-xerror",
         "-y",
         "-i",
         source,
@@ -701,25 +941,16 @@ async function generateScene(
       { signal, timeout: 120_000 },
     );
     const checked = await probe(clip, signal);
-    if (checked.duration <= 0)
-      throw new Error(`${job.id} could not be normalized.`);
     clipIds.push(job.id);
     clipFacts.push(checked);
     if (typeof job.elapsed_seconds === "number")
       elapsed.push(job.elapsed_seconds);
-    totalDuration += checked.duration;
-    referenceId = job.id;
-    referenceKind = "clip";
+    totalDuration += measured.duration;
   }
 
-  if (preset === "native" && clipIds.length !== 1) {
-    throw new Error(
-      "The native preset requires one verified eight-second source clip.",
-    );
-  }
   if (clipFacts.some((item) => item.hasAudio !== clipFacts[0]?.hasAudio)) {
     throw new Error(
-      "Generated continuation clips disagree about audio streams; refusing to discard or fabricate narration.",
+      "Generated continuation clips disagree about audio streams.",
     );
   }
   const concatList = join(directory, `${scene.id}-clips.txt`);
@@ -727,13 +958,13 @@ async function generateScene(
     concatList,
     clipIds.map((id) => `file '${assetFile("clip", id)}'`).join("\n"),
   );
-  const finalJobId = clipIds.at(-1)!;
-  const sceneFile = assetFile("film", finalJobId);
+  const source = join(directory, `${scene.id}-combined.mp4`);
   await exec(
     "ffmpeg",
     [
       "-v",
       "error",
+      "-xerror",
       "-y",
       "-f",
       "concat",
@@ -741,91 +972,164 @@ async function generateScene(
       "0",
       "-i",
       concatList,
-      "-t",
-      String(scene.duration_seconds),
-      "-vf",
-      portraitFilter,
-      "-frames:v",
-      String(scene.duration_seconds * VIDEO_SIZE.fps),
-      "-c:v",
-      "libx264",
-      "-pix_fmt",
-      "yuv420p",
-      "-c:a",
-      "aac",
-      "-movflags",
-      "+faststart",
-      sceneFile,
+      "-c",
+      "copy",
+      source,
     ],
     { signal, timeout: 120_000 },
   );
-  const checked = await probe(sceneFile, signal);
-  if (Math.abs(checked.duration - scene.duration_seconds) > 0.01) {
-    throw new Error(`Prepared scene measured ${checked.duration}s.`);
-  }
+  const finalJobId = clipIds.at(-1)!;
+  const prepared = await prepareScene(source, finalJobId, scene, signal);
+  const rawSource = join(directory, `${clipIds[0]}-source.mp4`);
+  const rawFacts = await probe(rawSource, signal, false);
   return {
     jobId: finalJobId,
+    sceneId: scene.id,
     url: assetUrl("film", finalJobId),
     sourceUrl: assetUrl("video", clipIds[0]!),
     elapsedSeconds:
       elapsed.length === clipIds.length
         ? elapsed.reduce((sum, value) => sum + value, 0)
         : null,
-    ...checked,
+    duration: prepared.duration,
+    width: prepared.width,
+    height: prepared.height,
+    frameRate: prepared.frameRate,
     sourceDuration: totalDuration,
-    referenceJobId,
+    sourceWidth: rawFacts.width,
+    sourceHeight: rawFacts.height,
+    sourceFrameRate: rawFacts.frameRate,
+    upscaled:
+      VIDEO_SIZE.width > rawFacts.width || VIDEO_SIZE.height > rawFacts.height,
+    referenceJobId: sceneReference.jobId,
     referenceAssetId: firstReferenceAssetId,
     clipJobIds: clipIds,
-    hasAudio: checked.hasAudio,
+    hasAudio: prepared.hasAudio,
+    qa: sceneQa(prepared),
   };
+}
+
+async function generateScene(
+  run: Running,
+  board: MediaStoryboard,
+  scene: MediaStoryboard["scenes"][number],
+  reference: MediaArtifact,
+  directory: string,
+  phosphenePartSeconds: number | null,
+): Promise<MediaArtifact> {
+  if (scene.model === H3_VIDEO_MODEL) {
+    if (phosphenePartSeconds === null) {
+      throw new MediaError(
+        503,
+        "Phosphene did not advertise a supported Hailuo H3 clip duration.",
+      );
+    }
+    return generatePhospheneScene(
+      run,
+      board,
+      scene,
+      reference,
+      directory,
+      phosphenePartSeconds,
+    );
+  }
+  return generateMacScene(run, board, scene, reference, directory);
 }
 
 async function composeFilm(
   run: Running,
+  board: MediaStoryboard,
   directory: string,
   scenes: MediaArtifact[],
-  previousComposition?: MediaJob,
 ) {
   const signal = run.signal.signal;
+  if (
+    scenes.length !== board.scenes.length ||
+    scenes.some(
+      (artifact, index) => artifact.sceneId !== board.scenes[index]?.id,
+    )
+  ) {
+    throw new Error(
+      "The completed scene artifacts do not match the storyboard timeline.",
+    );
+  }
   if (new Set(scenes.map((scene) => scene.hasAudio)).size > 1) {
     throw new Error(
       "The generated scenes disagree about audio streams; refusing to discard or fabricate narration.",
     );
   }
-  const usesPhosphene = scenes.some((scene) => scene.providerJobId);
+  if (
+    scenes.some(
+      (scene, index) =>
+        Math.abs(
+          (scene.duration ?? 0) - board.scenes[index]!.duration_seconds,
+        ) > 0.02,
+    )
+  ) {
+    throw new Error("A prepared scene does not match its storyboard duration.");
+  }
   const clipIds = scenes.flatMap((scene) => scene.clipJobIds ?? [scene.jobId]);
   const output = join(directory, "final.mp4");
-  let job: MediaJob | null = null;
-  let sourceDuration = scenes.reduce(
+  const sourceDuration = scenes.reduce(
     (sum, scene) => sum + (scene.sourceDuration ?? scene.duration ?? 0),
     0,
   );
-  if (!usesPhosphene) {
-    job =
-      previousComposition ??
-      (await submitMacJob(run, "video", "/v1/videos/compose", {
-        segment_asset_ids: clipIds,
-        output_name: "nomadguard-final.mp4",
-      }));
-    const source = join(directory, "composition.mp4");
-    await writeFile(
-      source,
-      Buffer.from(
-        await (
-          await macRequest(jobPath("video", job.id) + "/download")
-        ).arrayBuffer(),
-      ),
-    );
-    sourceDuration = (await probe(source, signal)).duration;
-  }
-  const outputId = job?.id ?? localVideoId();
+  const outputId = localVideoId();
   const list = join(directory, "segments.txt");
-  // The API concatenates the original sources. The export joins two prepared cuts
-  // so the handoff frame is exactly at the eight-second boundary.
-  await writeFile(
-    list,
-    scenes.map(({ jobId }) => `file '${assetFile("film", jobId)}'`).join("\n"),
-  );
+  const files = scenes.map(({ jobId }) => assetFile("film", jobId));
+  if (board.end_card) {
+    const card = join(directory, "end-card.ppm");
+    const cardVideo = join(directory, "end-card.mp4");
+    await writeFile(
+      card,
+      endCardPixels(board.end_card.brand, board.end_card.cta),
+    );
+    const cardArgs = [
+      "-v",
+      "error",
+      "-xerror",
+      "-y",
+      "-loop",
+      "1",
+      "-framerate",
+      String(VIDEO_SIZE.fps),
+      "-i",
+      card,
+    ];
+    if (scenes[0]?.hasAudio) {
+      cardArgs.push(
+        "-f",
+        "lavfi",
+        "-t",
+        "1",
+        "-i",
+        "anullsrc=channel_layout=stereo:sample_rate=48000",
+      );
+    }
+    cardArgs.push(
+      "-t",
+      "1",
+      "-frames:v",
+      String(VIDEO_SIZE.fps),
+      "-map",
+      "0:v:0",
+    );
+    if (scenes[0]?.hasAudio) cardArgs.push("-map", "1:a:0");
+    cardArgs.push(
+      "-r",
+      String(VIDEO_SIZE.fps),
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+    );
+    if (scenes[0]?.hasAudio)
+      cardArgs.push("-c:a", "aac", "-ac", "2", "-ar", "48000");
+    cardArgs.push("-movflags", "+faststart", cardVideo);
+    await exec("ffmpeg", cardArgs, { signal, timeout: 120_000 });
+    files.push(cardVideo);
+  }
+  await writeFile(list, files.map((file) => `file '${file}'`).join("\n"));
   await exec(
     "ffmpeg",
     [
@@ -838,6 +1142,8 @@ async function composeFilm(
       "0",
       "-i",
       list,
+      "-t",
+      String(board.duration_seconds),
       "-c",
       "copy",
       "-movflags",
@@ -847,8 +1153,22 @@ async function composeFilm(
     { signal, timeout: 120_000 },
   );
   const checked = await probe(output, signal);
-  if (Math.abs(checked.duration - 16) > 0.01)
-    throw new Error(`Composed film measured ${checked.duration}s.`);
+  if (
+    Math.abs(checked.duration - board.duration_seconds) > 0.02 ||
+    checked.width !== VIDEO_SIZE.width ||
+    checked.height !== VIDEO_SIZE.height ||
+    Math.abs(checked.frameRate - VIDEO_SIZE.fps) > 0.1
+  ) {
+    throw new Error(
+      `Composed film is ${checked.duration}s at ${checked.width}x${checked.height}/${checked.frameRate}fps; expected ${board.duration_seconds}s at ${VIDEO_SIZE.width}x${VIDEO_SIZE.height}/${VIDEO_SIZE.fps}fps.`,
+    );
+  }
+  const signals = await inspectSceneSignals(output, signal);
+  if (signals.blackDuration > 0.05 || signals.frozenDuration > 0.5) {
+    throw new Error(
+      `Final technical QA rejected the film (black ${signals.blackDuration.toFixed(2)}s, frozen ${signals.frozenDuration.toFixed(2)}s).`,
+    );
+  }
   await exec(
     "ffmpeg",
     [
@@ -870,8 +1190,8 @@ async function composeFilm(
   return {
     jobId: outputId,
     url,
-    sourceUrl: job ? assetUrl("video", job.id) : url,
-    elapsedSeconds: job?.elapsed_seconds ?? null,
+    sourceUrl: url,
+    elapsedSeconds: null,
     ...checked,
     sourceDuration,
     hasAudio: scenes.every((scene) => scene.hasAudio),
@@ -881,26 +1201,24 @@ async function composeFilm(
 
 export function retryMediaExport(id: string): MediaRun {
   const run = findMediaRun(id);
-  const { scene_01, scene_02 } = run.state.artifacts;
+  const parsedInput = JSON.parse(run.input) as { storyboard?: unknown };
+  const board = mediaStoryboardSchema.parse(parsedInput.storyboard);
+  const scenes = board.scenes.map(
+    (scene) => run.state.artifacts[scene.id as MediaStage],
+  );
   if (
     run.state.status !== "failed" ||
     run.state.stage !== "final" ||
-    !scene_01 ||
-    !scene_02
+    scenes.some((scene) => !scene)
   ) {
     throw new MediaError(
       409,
-      "Two completed scenes and a failed export are required to retry.",
+      "Every storyboard scene and a failed export are required to retry.",
     );
   }
   if ([...runs.values()].some((other) => active.has(other.state.status))) {
     throw new MediaError(409, "A Mac render is already in progress.");
   }
-  const job = run.state.job;
-  const previous =
-    job?.id.startsWith("cmp_job_") && job.status.toLowerCase() === "completed"
-      ? job
-      : undefined;
   run.signal = new AbortController();
   publish(run, { status: "running", error: null });
   const directory = join(tmpdir(), "nomadguard-media", id);
@@ -908,9 +1226,9 @@ export function retryMediaExport(id: string): MediaRun {
     try {
       const final = await composeFilm(
         run,
+        board,
         directory,
-        [scene_01, scene_02],
-        previous,
+        scenes as MediaArtifact[],
       );
       run.signal.signal.throwIfAborted();
       publish(run, {
@@ -967,23 +1285,29 @@ async function produce(run: Running, input: GenerationInput) {
         "The Mac API must be healthy and configured for exactly one GPU worker.",
       );
     }
-    const requiresImage = input.stage === "image" || input.stage === "final";
-    const requiresVideo = input.stage !== "image";
+    const requiresImage =
+      input.stage === "image" || input.stage.startsWith("reference_");
+    const requiresVideo = input.stage.startsWith("scene_");
     const board = input.storyboard;
+    const requestedSceneId = input.stage.startsWith("scene_")
+      ? input.stage
+      : input.stage.startsWith("reference_")
+        ? input.stage.slice("reference_".length)
+        : null;
     const requestedScenes =
-      input.stage === "scene_01"
-        ? [board.segments[0]]
-        : input.stage === "scene_02"
-          ? [board.segments[1]]
-          : input.stage === "final"
-            ? board.segments
+      input.stage === "final"
+        ? board.scenes
+        : requestedSceneId
+          ? board.scenes.filter((scene) => scene.id === requestedSceneId)
+          : input.stage === "image"
+            ? board.scenes.slice(0, 1)
             : [];
-    const needsLtx = requestedScenes.some(
-      (scene) => scene.model === VIDEO_MODEL,
-    );
-    const needsH3 = requestedScenes.some(
-      (scene) => scene.model === H3_VIDEO_MODEL,
-    );
+    const needsLtx =
+      requiresVideo &&
+      requestedScenes.some((scene) => scene.model === VIDEO_MODEL);
+    const needsH3 =
+      requiresVideo &&
+      requestedScenes.some((scene) => scene.model === H3_VIDEO_MODEL);
     const imageModel = turboImageApiModel(info.models);
     const available = (id: string) =>
       info.models.some((model) => model.id === id && model.available);
@@ -999,6 +1323,15 @@ async function produce(run: Running, input: GenerationInput) {
         "The Mac GPU is busy or queued; no video job was submitted.",
       );
     }
+    if (
+      requiresImage &&
+      (info.resources.gpu_busy || info.resources.queue_len > 0)
+    ) {
+      throw new MediaError(
+        409,
+        "The Mac GPU is busy or queued; no reference-image job was submitted.",
+      );
+    }
     if (needsLtx && !available(VIDEO_MODEL)) {
       throw new MediaError(503, "The Mac LTX video model is unavailable.");
     }
@@ -1008,6 +1341,7 @@ async function produce(run: Running, input: GenerationInput) {
         "The portrait preset is disabled pending a verified Mac duration and aspect ratio.",
       );
     }
+    let phosphenePartSeconds: number | null = null;
     if (needsH3) {
       const phosphene = await getPhospheneInfo();
       if (!phosphene.configured || !phosphene.available) {
@@ -1022,54 +1356,297 @@ async function produce(run: Running, input: GenerationInput) {
           "The Phosphene GPU is busy or queued; no Hailuo H3 job was submitted.",
         );
       }
+      phosphenePartSeconds = phosphene.part_seconds;
     }
-    const renderPreset: Exclude<MediaPreset, "disabled"> =
-      info.preset === "disabled" ? "verify" : info.preset;
     const directory = join(tmpdir(), "nomadguard-media", run.state.id);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const record = (stage: MediaStage, artifact: MediaArtifact) =>
       publish(run, {
         artifacts: { ...run.state.artifacts, [stage]: artifact },
       });
-    const stage = (next: MediaStage) =>
-      publish(run, { stage: next, job: null });
-    if (requiresImage && imageModel) {
+    const stage = (next: MediaStage) => {
+      const sceneIndex = board.scenes.findIndex((scene) => scene.id === next);
+      publish(run, {
+        stage: next,
+        job: null,
+        ...(sceneIndex >= 0
+          ? { sceneIndex: sceneIndex + 1, sceneCount: board.scenes.length }
+          : {}),
+      });
+    };
+    if (input.stage === "image" && imageModel) {
       stage("image");
-      record("image", await generateImage(run, board, directory, imageModel));
+      addMediaLog(
+        run,
+        "image",
+        "started",
+        "Generating opening reference image.",
+      );
+      const firstScene = board.scenes[0]!;
+      record(
+        "image",
+        await generateImage(run, board, firstScene, directory, imageModel),
+      );
+      addMediaLog(
+        run,
+        "image",
+        "completed",
+        "Opening reference image generated.",
+      );
     }
-    if (input.stage === "scene_01" || input.stage === "final") {
-      stage("scene_01");
-      const imageId =
-        run.state.artifacts.image?.jobId ?? input.reference?.jobId;
-      if (!imageId)
+    if (input.stage.startsWith("reference_") && imageModel) {
+      const scene = requestedScenes[0]!;
+      stage(input.stage);
+      addMediaLog(
+        run,
+        input.stage,
+        "started",
+        `Generating an independent reference for ${scene.id}.`,
+        scene.id,
+      );
+      record(
+        input.stage,
+        await generateImage(run, board, scene, directory, imageModel),
+      );
+      addMediaLog(
+        run,
+        input.stage,
+        "completed",
+        `Reference image for ${scene.id} generated.`,
+        scene.id,
+      );
+    }
+    const producedScenes: MediaArtifact[] = [];
+    if (input.stage === "final") {
+      for (const scene of board.scenes) {
+        stage(scene.id as MediaStage);
+        const approval = input.approvedScenes![scene.id]!;
+        if (approval.url !== assetUrl("film", approval.jobId)) {
+          throw new MediaError(
+            409,
+            `The approval for ${scene.id} does not match its generated scene.`,
+          );
+        }
+        const checked = await probe(
+          assetFile("film", approval.jobId),
+          run.signal.signal,
+        );
+        const signals = await inspectSceneSignals(
+          assetFile("film", approval.jobId),
+          run.signal.signal,
+        );
+        const failures: string[] = [];
+        if (Math.abs(checked.duration - scene.duration_seconds) > 0.02)
+          failures.push("Duration does not match the storyboard.");
+        if (
+          checked.width !== VIDEO_SIZE.width ||
+          checked.height !== VIDEO_SIZE.height
+        )
+          failures.push("Resolution does not match 1080x1920.");
+        if (Math.abs(checked.frameRate - VIDEO_SIZE.fps) > 0.1)
+          failures.push("Frame rate does not match 30fps.");
+        if (signals.blackDuration > 0.05)
+          failures.push("Black frames exceed the allowed limit.");
+        if (signals.frozenDuration > 0.5)
+          failures.push("Frozen frames exceed the allowed limit.");
+        if (failures.length) {
+          throw new Error(
+            `Technical QA rejected ${scene.id}: ${failures.join(" ")}`,
+          );
+        }
+        const url = assetUrl("film", approval.jobId);
+        const artifact: MediaArtifact = {
+          jobId: approval.jobId,
+          sceneId: scene.id,
+          url,
+          sourceUrl: url,
+          elapsedSeconds: null,
+          duration: checked.duration,
+          sourceDuration: checked.duration,
+          width: checked.width,
+          height: checked.height,
+          frameRate: checked.frameRate,
+          hasAudio: checked.hasAudio,
+          qa: {
+            passed: true,
+            attempts: 1,
+            technical: {
+              duration: checked.duration,
+              width: checked.width,
+              height: checked.height,
+              frameRate: checked.frameRate,
+              blackDuration: signals.blackDuration,
+              frozenDuration: signals.frozenDuration,
+              failures,
+            },
+            visual: {
+              passed: true,
+              model: "human-review",
+              issues: [],
+              notes: "Scene was approved in the studio review.",
+            },
+          },
+        };
+        record(scene.id as MediaStage, artifact);
+        producedScenes.push(artifact);
+        addMediaLog(
+          run,
+          scene.id as MediaStage,
+          "qa",
+          "Scene passed export technical checks and was visually approved.",
+          scene.id,
+        );
+      }
+      stage("final");
+      record("final", await composeFilm(run, board, directory, producedScenes));
+      addMediaLog(
+        run,
+        "final",
+        "completed",
+        "Final composition passed duration, resolution, frame-rate, black-frame and freeze checks.",
+      );
+    } else if (input.stage.startsWith("scene_")) {
+      const scene = requestedScenes[0]!;
+      stage(scene.id as MediaStage);
+      addMediaLog(
+        run,
+        scene.id as MediaStage,
+        "started",
+        `Generating ${scene.duration_seconds}s scene.`,
+        scene.id,
+      );
+      const sceneIndex = board.scenes.findIndex((item) => item.id === scene.id);
+      const priorSceneId =
+        sceneIndex > 0 ? board.scenes[sceneIndex - 1]?.id : undefined;
+      const previousScene = priorSceneId
+        ? run.state.artifacts[priorSceneId as MediaStage]
+        : undefined;
+      let reference: MediaArtifact | undefined;
+      if (scene.reference_mode === "previous_scene_last_frame") {
+        reference = input.reference
+          ? {
+              jobId: input.reference.jobId,
+              url: input.reference.url,
+              sourceUrl: input.reference.url,
+              elapsedSeconds: null,
+            }
+          : previousScene;
+      } else if (input.reference) {
+        reference = {
+          jobId: input.reference.jobId,
+          url: input.reference.url,
+          sourceUrl: input.reference.url,
+          elapsedSeconds: null,
+        };
+      }
+      if (!reference) {
         throw new MediaError(
           409,
-          "Generate the reference image before scene 1.",
+          `Generate ${scene.reference_mode === "independent" ? "the reference image for" : "the previous scene before"} ${scene.id}.`,
         );
-      record(
-        "scene_01",
-        await generateScene(run, board, 0, imageId, directory, renderPreset),
-      );
-    }
-    if (input.stage === "scene_02" || input.stage === "final") {
-      stage("scene_02");
-      const sceneId =
-        run.state.artifacts.scene_01?.jobId ?? input.reference?.jobId;
-      if (!sceneId)
-        throw new MediaError(409, "Generate scene 1 before scene 2.");
-      record(
-        "scene_02",
-        await generateScene(run, board, 1, sceneId, directory, renderPreset),
-      );
-    }
-    if (input.stage === "final") {
-      stage("final");
-      record(
-        "final",
-        await composeFilm(run, directory, [
-          run.state.artifacts.scene_01!,
-          run.state.artifacts.scene_02!,
-        ]),
+      }
+      let acceptedArtifact: MediaArtifact | null = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const artifact = await generateScene(
+          run,
+          board,
+          scene,
+          reference,
+          directory,
+          phosphenePartSeconds,
+        );
+        if (!artifact.qa)
+          throw new Error(`Technical QA data is missing for ${scene.id}.`);
+        artifact.qa.attempts = attempt;
+        try {
+          const frames = await visualQaFrames(
+            artifact,
+            scene,
+            directory,
+            run.signal.signal,
+          );
+          artifact.qa.visual = await runMediaSceneVisualQa({
+            frames,
+            scenePrompt: [
+              scene.prompt,
+              `Camera: ${scene.camera}`,
+              `Environment: ${scene.environment}`,
+              `Composition: ${scene.composition}`,
+              `Avoid: ${scene.negative_prompt}`,
+            ].join("\n"),
+            identity: `${board.character_identity}. ${scene.consistency}`,
+          });
+        } catch (error) {
+          const message =
+            error instanceof Error
+              ? error.message
+              : "The vision QA call failed.";
+          artifact.qa.visual = {
+            passed: false,
+            model: null,
+            issues: ["Automated visual QA is unavailable."],
+            notes: message.slice(0, 1000),
+          };
+          artifact.qa.passed = false;
+          record(scene.id as MediaStage, artifact);
+          addMediaLog(
+            run,
+            scene.id as MediaStage,
+            "failed",
+            `Visual QA is unavailable; scene held for review: ${message}`,
+            scene.id,
+          );
+          throw new Error(
+            `Visual QA could not run for ${scene.id}; the clip is held for review. ${message}`,
+          );
+        }
+        artifact.qa.passed =
+          artifact.qa.visual.passed &&
+          artifact.qa.technical.failures.length === 0;
+        addMediaLog(
+          run,
+          scene.id as MediaStage,
+          "qa",
+          artifact.qa.passed
+            ? `Visual QA passed on attempt ${attempt}.`
+            : `Visual QA rejected the scene: ${artifact.qa.visual.issues.join(" ") || artifact.qa.visual.notes}`,
+          scene.id,
+        );
+        if (artifact.qa.passed) {
+          acceptedArtifact = artifact;
+          break;
+        }
+        if (attempt === 1) {
+          addMediaLog(
+            run,
+            scene.id as MediaStage,
+            "retry",
+            "Regenerating only this scene after visual QA rejection.",
+            scene.id,
+          );
+        } else {
+          record(scene.id as MediaStage, artifact);
+          addMediaLog(
+            run,
+            scene.id as MediaStage,
+            "failed",
+            "Visual QA rejected both attempts; scene is held for review.",
+            scene.id,
+          );
+          throw new Error(
+            `Visual QA rejected ${scene.id} after two attempts. Review or regenerate this scene.`,
+          );
+        }
+      }
+      if (!acceptedArtifact)
+        throw new Error(`Scene ${scene.id} did not pass visual QA.`);
+      record(scene.id as MediaStage, acceptedArtifact);
+      addMediaLog(
+        run,
+        scene.id as MediaStage,
+        "completed",
+        "Scene generated and passed technical and visual QA.",
+        scene.id,
       );
     }
     run.signal.signal.throwIfAborted();
@@ -1102,15 +1679,19 @@ async function produce(run: Running, input: GenerationInput) {
             : "Cancellation could not be confirmed.";
       }
     }
+    const errorMessage =
+      cancellationError ??
+      (cancelled
+        ? null
+        : error instanceof Error
+          ? error.message
+          : "Mac media generation failed.");
+    if (errorMessage) {
+      addMediaLog(run, run.state.stage as MediaStage, "failed", errorMessage);
+    }
     publish(run, {
       status: cancelled ? "cancelled" : "failed",
-      error:
-        cancellationError ??
-        (cancelled
-          ? null
-          : error instanceof Error
-            ? error.message
-            : "Mac media generation failed."),
+      error: errorMessage,
     });
   } finally {
     const expiry = setTimeout(
@@ -1132,15 +1713,18 @@ export function startMediaRun(input: GenerationInput): MediaRun {
       );
     return existing.state;
   }
-  if (input.stage === "scene_01" || input.stage === "scene_02") {
-    const kind = input.stage === "scene_01" ? "image" : "film";
+  if (input.stage.startsWith("scene_")) {
+    const scene = input.storyboard.scenes.find(
+      (item) => item.id === input.stage,
+    )!;
+    const kind = scene.reference_mode === "independent" ? "image" : "film";
     if (
       !input.reference ||
       input.reference.url !== assetUrl(kind, input.reference.jobId)
     ) {
       throw new MediaError(
         409,
-        `Generate ${kind === "image" ? "the reference image" : "scene 1"} first.`,
+        `Generate ${kind === "image" ? `the reference image for ${scene.id}` : "the previous scene"} first.`,
       );
     }
   }
@@ -1155,6 +1739,7 @@ export function startMediaRun(input: GenerationInput): MediaRun {
       job: null,
       jobIds: [],
       artifacts: {},
+      logs: [],
       error: null,
     },
     signal: new AbortController(),

@@ -445,10 +445,13 @@ export async function runCreativeStrategyBrief(
       aspect_ratio: brief.aspect_ratio,
       creative_constraints: {
         production_method: "AI video generation",
-        video_segments: 2,
-        segment_duration_seconds: 8,
+        video_segments: Math.ceil(
+          (brief.duration === 16 ? brief.duration - 1 : brief.duration) / 3,
+        ),
+        segment_duration_seconds: 3,
         character_consistency: true,
         reference_starting_image: true,
+        branded_end_card_seconds: brief.duration === 16 ? 1 : 0,
         preferred_style: "Cinematic, premium, relatable, unexpected humor",
         avoid_unverified_claims: true,
       },

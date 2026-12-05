@@ -15,6 +15,7 @@ import type {
   StrategyState,
   StrategyStreamEvent,
 } from "@/lib/nomadguard/creative-strategy";
+import { ProcessRecovery } from "@/components/process-recovery";
 import { DEFAULT_BRIEF } from "@/lib/nomadguard/types";
 import { previewPathPrefix } from "@/lib/preview-path-prefix";
 
@@ -334,6 +335,15 @@ export function StrategyStream({
         model.providerID === selectedProviderID && model.id === selectedModelID,
     );
   const statusText = STATUS_LABEL[state] ?? state;
+  // Continue re-runs with the chosen model; Restart resets to Auto first.
+  // (The gateway session itself is gone once the stream stops, so neither
+  // can resume mid-answer — both start a fresh generation.)
+  const continueStrategy = () => void start(choice);
+  const restartStrategy = () => {
+    setChoice("auto");
+    setVariantChoice("default");
+    void start("auto");
+  };
 
   return (
     <section className="rounded-card border border-line bg-mist p-4 sm:p-5">
@@ -521,8 +531,29 @@ export function StrategyStream({
               <p className="mt-1 break-words">{error.message}</p>
             </div>
           )}
+          {!running && (error || state === "CANCELLED") && (
+            <ProcessRecovery
+              stage="Creative strategy"
+              onContinue={continueStrategy}
+              onRestart={restartStrategy}
+            />
+          )}
         </div>
       )}
+
+      {!running &&
+        state === "CANCELLED" &&
+        !error &&
+        !showAngles &&
+        !liveText && (
+          <div className="mt-4">
+            <ProcessRecovery
+              stage="Creative strategy"
+              onContinue={continueStrategy}
+              onRestart={restartStrategy}
+            />
+          </div>
+        )}
 
       {metrics && (
         <dl className="mt-4 flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted">

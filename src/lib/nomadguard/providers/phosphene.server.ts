@@ -18,12 +18,13 @@ type PhospheneState = {
 
 type PhospheneOptions = {
   app?: string;
-  engines?: { h3?: { available?: boolean } };
+  engines?: { h3?: { available?: boolean; part_seconds?: number } };
 };
 
 export type PhospheneInfo = {
   configured: boolean;
   available: boolean;
+  part_seconds: number | null;
   gpu_busy: boolean;
   queue_len: number;
   error: string | null;
@@ -101,11 +102,21 @@ async function phospheneJson<T>(path: string, init?: RequestInit): Promise<T> {
   }
 }
 
+// A network-level fetch failure (nothing listening at the loopback port)
+// means Phosphene is not running at all — no job can be active. HTTP errors
+// and invalid payloads from a reachable service stay conservative instead.
+function isPhospheneNetworkError(error: unknown): boolean {
+  if (error instanceof TypeError) return true;
+  const cause = (error as { cause?: { code?: string } } | null)?.cause;
+  return cause?.code === "ECONNREFUSED" || cause?.code === "ENOTFOUND";
+}
+
 export async function getPhospheneInfo(): Promise<PhospheneInfo> {
   if (!process.env.PHOSPHENE_API_BASE_URL?.trim()) {
     return {
       configured: false,
       available: false,
+      part_seconds: null,
       gpu_busy: false,
       queue_len: 0,
       error: "Set PHOSPHENE_API_BASE_URL to expose Hailuo H3.",
@@ -121,24 +132,37 @@ export async function getPhospheneInfo(): Promise<PhospheneInfo> {
       throw new Error("The configured local service is not Phosphene.");
     if (!Array.isArray(status.queue))
       throw new Error("Phosphene did not report its queue state.");
+    const partSeconds = options.engines?.h3?.part_seconds;
+    const supportsH3 =
+      options.engines?.h3?.available === true &&
+      typeof partSeconds === "number" &&
+      Number.isInteger(partSeconds) &&
+      partSeconds >= 3 &&
+      partSeconds <= 30;
     return {
       configured: true,
-      available: options.engines?.h3?.available === true,
+      available: supportsH3,
+      part_seconds: supportsH3 ? partSeconds : null,
       gpu_busy: status.gpu?.busy === true || Boolean(status.current),
       queue_len: status.queue.length,
       error:
-        options.engines?.h3?.available === true
+        supportsH3
           ? null
-          : "Hailuo H3 is not available in Phosphene.",
+          : options.engines?.h3?.available
+            ? "Phosphene did not advertise a supported Hailuo H3 part duration."
+            : "Hailuo H3 is not available in Phosphene.",
     };
   } catch (error) {
+    const unreachable = isPhospheneNetworkError(error);
     return {
       configured: true,
       available: false,
-      gpu_busy: true,
+      part_seconds: null,
+      gpu_busy: !unreachable,
       queue_len: 0,
-      error:
-        error instanceof Error
+      error: unreachable
+        ? "Phosphene is not reachable at the configured loopback base URL (Hailuo H3 unavailable; local LTX/FLUX generation is unaffected)."
+        : error instanceof Error
           ? error.message
           : "Phosphene status is unavailable.",
     };
@@ -147,10 +171,20 @@ export async function getPhospheneInfo(): Promise<PhospheneInfo> {
 
 export async function assertPhospheneIdle(signal?: AbortSignal) {
   if (!process.env.PHOSPHENE_API_BASE_URL?.trim()) return;
-  const [identity, status] = await Promise.all([
-    phospheneJson<PhospheneOptions>("/agents/info", { signal }),
-    phospheneJson<PhospheneState>("/status", { signal }),
-  ]);
+  let identity: PhospheneOptions;
+  let status: PhospheneState;
+  try {
+    [identity, status] = await Promise.all([
+      phospheneJson<PhospheneOptions>("/agents/info", { signal }),
+      phospheneJson<PhospheneState>("/status", { signal }),
+    ]);
+  } catch (error) {
+    // Nothing listening on the loopback port: Phosphene is not running, so
+    // no Phosphene job can collide with local LTX/FLUX inference. Aborts
+    // and HTTP/payload errors from a reachable service still fail closed.
+    if (!signal?.aborted && isPhospheneNetworkError(error)) return;
+    throw error;
+  }
   if (identity.app !== "phosphene" || !Array.isArray(status.queue))
     throw new Error("Cannot verify the Phosphene GPU scheduler.");
   if (status.gpu?.busy || status.current || status.queue.length > 0) {
@@ -185,17 +219,23 @@ export async function uploadPhospheneImage(
   return result.path;
 }
 
-export function h3JobFields(input: { prompt: string; imagePath: string }) {
+export function h3JobFields(
+  input: { prompt: string; imagePath: string },
+  partSeconds: number,
+) {
+  if (!Number.isInteger(partSeconds) || partSeconds < 3 || partSeconds > 30) {
+    throw new RangeError("Phosphene must advertise an H3 part from 3 to 30 seconds.");
+  }
   return new URLSearchParams({
     mode: "i2v",
     engine: "h3",
     prompt: input.prompt,
     width: "576",
     height: "1024",
-    frames: "241",
+    frames: String(partSeconds * 24 + 1),
     frame_rate: "24",
     h3_quality: "standard",
-    h3_length: "10s",
+    h3_length: `${partSeconds}s`,
     image: input.imagePath,
     enhance: "false",
   });
@@ -204,13 +244,14 @@ export function h3JobFields(input: { prompt: string; imagePath: string }) {
 export async function startH3Job(input: {
   prompt: string;
   imagePath: string;
+  partSeconds: number;
   signal: AbortSignal;
 }) {
   const result = await phospheneJson<{ ok?: boolean; id?: string }>(
     "/queue/add",
     {
       method: "POST",
-      body: h3JobFields(input),
+      body: h3JobFields(input, input.partSeconds),
       signal: input.signal,
     },
   );

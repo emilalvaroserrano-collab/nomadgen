@@ -97,6 +97,7 @@ function LiveStudio({ id }: { id: string }) {
       data: {
         brief: project.briefText,
         strategy: project.creativeStrategy,
+        durationSeconds: project.duration,
         preferredModel: project.strategyMetrics
           ? {
               providerID: project.strategyMetrics.provider,
@@ -174,7 +175,7 @@ function LiveStudio({ id }: { id: string }) {
   if (needsStrategy) {
     return (
       <Shell>
-        <main className="mx-auto max-w-4xl space-y-4 px-3 py-4 sm:px-4 sm:py-6">
+        <main className="mx-auto w-full max-w-3xl space-y-4 px-4 py-4 sm:py-6">
           <StrategyStream
             briefText={project.briefText}
             duration={project.duration}

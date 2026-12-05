@@ -33,7 +33,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-dvh bg-paper text-ink">
       <header className="sticky top-0 z-30 border-b border-line bg-paper/95 backdrop-blur pt-[env(safe-area-inset-top)]">
-        <div className="mx-auto flex h-14 max-w-6xl items-center gap-2 px-3">
+        <div className="mx-auto flex h-14 w-full max-w-3xl items-center gap-2 px-4">
           <Link to="/" className="flex min-w-0 items-center gap-2">
             <img src="/favicon.svg" alt="" className="size-8 shrink-0" />
             <span className="truncate font-display text-base text-ink">NomadGuard</span>

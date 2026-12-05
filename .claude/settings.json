@@ -1,0 +1,60 @@
+{
+  "enableWorkflows": true,
+  "sandbox": {
+    "enabled": true,
+    "allowLocalBinding": true,
+    "additionalDirectories": ["/Volumes/1TB-extended/nomad-flow/nomad"]
+  },
+  "model": "opus",
+  "permissions": {
+    "allow": [
+      "Bash(ffmpeg *)",
+      "Bash(ffprobe *)",
+      "Edit(src/**)",
+      "Write(public/demo/*)",
+      "Read",
+      "Agent(claude-code-guide)"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jq -r '.tool_response.filePath // .tool_input.file_path' | grep -E '^src/(lib|components|routes)/.*\\.tsx$|^public/demo/.*\\..+$' && echo \"Hook fired for: $FILE\" || true"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jq -r '.tool_input.command' | grep -E '(ffmpeg|ffprobe|git|npm)\\s+' >> /tmp/claude-nomad-logs.txt || true"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jq -r '.tool_input.file_path // .tool_response.filePath' | grep '\\.(tsx|ts)$' && echo \"Files edited: $(echo \\\"$FILE\\\" | tr '/' ' ')\" >> /tmp/claude-nomad-logs.txt || true"
+          }
+        ]
+      }
+    }
+  },
+  "mcp_tools": {
+    "superpowers": true,
+    "frontend-design": true
+  },
+  "worktree": {
+    "path": "/Volumes/1TB-extended/nomad-flow/nomad",
+    "gitIgnore": true
+  }
+}

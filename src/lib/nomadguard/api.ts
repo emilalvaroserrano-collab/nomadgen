@@ -7,7 +7,13 @@ import {
 import type { CreativeStrategyBrief } from "./strategy";
 import { creativeStrategySchema } from "./creative-strategy";
 import type { StrategyModelRef } from "./creative-strategy";
-import { IMAGE_MODEL, mediaStoryboardFormat, mediaStoryboardSchema } from "./media-storyboard";
+import {
+  IMAGE_MODEL,
+  createDefaultMediaStoryboard,
+  mediaStoryboardSchema,
+  type MediaVisualQa,
+} from "./media-storyboard";
+import { parseVisualQaResult } from "./qa";
 import { LOCAL_PLAN_NOTE, localPlan } from "./local-planner";
 import { ProviderError } from "./video-provider";
 import { DashScopeProvider } from "./providers/dashscope.ts";
@@ -437,7 +443,8 @@ Rules:
 - One hero only, unless the brief explicitly asks for more people. That is the same individual in every scene.
 - characterRegistry is the identity lock. Describe age range, presentation, hair, face in plain words, exact clothing, and one signature prop. Copy that description into every imagePrompt and videoPrompt.
 - Hair, clothing, and the prop never change between scenes.
-- Shape the film as hook, tension, relief, then the brand line. The hook is a visible action, not a slogan.
+- Shape the film as a visual hook, escalating tension, a clear solution, and a concise branded finish. The hook is a visible action, not a slogan.
+- Prefer independent three-second shots with distinct camera compositions. Reuse a previous scene's last frame only for deliberately continuous physical action.
 - imagePrompt is one photograph: subject, action, place, camera, light. About 50 to 90 words. No collage and no rendered text.
 - videoPrompt is only what that same person does in that beat.
 - Leave onScreenText empty. Put the line in voiceover. Models draw text badly.
@@ -447,8 +454,8 @@ Rules:
 Return only valid JSON in the requested shape. Scene durations must sum exactly to the requested duration.`;
 
 const PLAN_INSTRUCTION = `Return only JSON with this shape:
-{"angles":[{"id":"angle-01","name":"","targetEmotion":"","audienceInsight":"","hook":"","concept":"","cta":"","scores":{"hookStrength":8,"audienceRelevance":8,"brandAlignment":8,"visualFeasibility":8}}],"selectedAngleId":"angle-01","selectionReason":"","expectedAdvertisingStrength":"","creativeRisks":[""],"storyboard":{"title":"","duration":12,"aspectRatio":"9:16","visualStyle":"","narration":"","characterRegistry":[{"id":"traveler-01","description":""}],"continuityRules":[""],"scenes":[{"id":"scene-01","start":0,"end":3,"duration":3,"purpose":"hook","description":"","camera":"","lighting":"","environment":"","characterAction":"","imagePrompt":"","videoPrompt":"","negativePrompt":"","voiceover":"","onScreenText":"","soundEffects":[],"transition":"cut"}]}}
-Use 3 or 4 scenes. The character description must be specific enough to regenerate the same person. Repeat it inside every imagePrompt and videoPrompt.`;
+{"angles":[{"id":"angle-01","name":"","targetEmotion":"","audienceInsight":"","hook":"","concept":"","cta":"","scores":{"hookStrength":8,"audienceRelevance":8,"brandAlignment":8,"visualFeasibility":8}}],"selectedAngleId":"angle-01","selectionReason":"","expectedAdvertisingStrength":"","creativeRisks":[""],"storyboard":{"title":"","duration":16,"aspectRatio":"9:16","visualStyle":"","narration":"","characterRegistry":[{"id":"traveler-01","description":""}],"continuityRules":[""],"scenes":[{"id":"scene-01","start":0,"end":3,"duration":3,"purpose":"hook","description":"","camera":"","lighting":"","environment":"","characterAction":"","imagePrompt":"","videoPrompt":"","negativePrompt":"","voiceover":"","onScreenText":"","soundEffects":[],"transition":"cut"}]}}
+For a 16-second ad, create five independently staged 3-second cinematic shots (0–15s) plus one deterministic 1-second branded end-card scene (15–16s). For other requested durations, use distinct short scenes around 3 seconds and make timestamps add up exactly. Use a unique camera angle and composition in every generated scene. The character description must be specific enough to regenerate the same person. Repeat it inside every imagePrompt and videoPrompt.`;
 
 async function completeJson(user: string) {
   return xai<{ choices: { message: { content: string } }[] }>(
@@ -470,6 +477,68 @@ async function completeJson(user: string) {
     },
   );
 }
+
+export const runMediaSceneVisualQa = createServerOnlyFn(
+  async (input: {
+    frames: string[];
+    scenePrompt: string;
+    identity: string;
+  }) => {
+    const response = await xai<{
+      model?: string;
+      choices?: { message?: { content?: string } }[];
+    }>(
+      "/v1/chat/completions",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          model: "grok-4.5",
+          temperature: 0,
+          max_tokens: 800,
+          response_format: { type: "json_object" },
+          messages: [
+            {
+              role: "system",
+              content:
+                "Judge a short commercial video from three timestamped frames. Return only JSON with keys: passed, anatomy_correct, natural_motion, storyboard_adherent, character_consistent, distinct_composition, issues (string array), notes. Set passed only when every criterion passes and there are no issues. Fail for malformed anatomy, unnatural motion, slow motion, repeated walking, duplicated objects, character or wardrobe drift, prompt/storyboard mismatch, or an indistinct composition.",
+            },
+            {
+              role: "user",
+              content: [
+                {
+                  type: "text",
+                  text: `Expected scene: ${input.scenePrompt}\nCharacter identity lock: ${input.identity}\nThe supplied frames are ordered from start to end; evaluate visual continuity and action.`,
+                },
+                ...input.frames.flatMap((url, index) => [
+                  {
+                    type: "text",
+                    text: `Frame ${index + 1} (${(index + 1) * 25}% of the clip):`,
+                  },
+                  { type: "image_url", image_url: { url } },
+                ]),
+              ],
+            },
+          ],
+        }),
+      },
+      90_000,
+    );
+    if (!response.ok) throw new Error(response.error);
+    const content = response.data.choices?.[0]?.message?.content;
+    if (!content) throw new Error("The vision model returned no QA result.");
+    let result: unknown;
+    try {
+      result = JSON.parse(content);
+    } catch {
+      throw new Error("The vision model returned invalid QA JSON.");
+    }
+    const qa: MediaVisualQa = parseVisualQaResult(result);
+    return {
+      ...qa,
+      model: response.data.model ?? "grok-4.5",
+    };
+  },
+);
 
 async function savedOrBuiltIn(cookieName: string, envName: string) {
   const { getCookie } = await cookieStore();
@@ -1267,20 +1336,33 @@ export const generate16sCreative = createServerFn({ method: "POST" })
     };
   });
 
-const STORYBOARD_SYSTEM = `Return one JSON object for a 16-second portrait NomadGuard ad. Continue the approved angle without analysis or new angles. Keep the same person, wardrobe, location and lighting throughout. Describe those locks in character_identity and visual_style. Write one opening still prompt and two continuous eight-second motion prompts with concrete camera movement and actions. Scene 2 must continue from the exact last frame of scene 1. Give each scene one short spoken line, and give the spot a concise CTA. Ground every claim in the brief. Include a short negative prompt. Keep each generation prompt under 500 characters. Copy the fixed values exactly and fill the empty strings:
-${JSON.stringify(mediaStoryboardFormat)}`;
+function storyboardSystem(durationSeconds: number) {
+  return `Return one JSON object for a ${durationSeconds}-second portrait NomadGuard ad. Continue the approved angle without analysis or new angles. Create distinct, independent shots around three seconds long, with five shots for a 15-second spot. For the existing 16-second format, use five 3-second scenes followed by a one-second branded end card. Every scene must have its own reference prompt, camera angle/movement, environment, composition, character consistency notes and negative prompt. Use a previous scene's last frame only when physical action must continue seamlessly; otherwise mark the scene independent. Keep the same character identity, wardrobe and product while varying scenery, camera placement and action. Motions must be natural real-time speed; avoid repeated walking. Include per-scene narration and synchronized sound-effect cues. Ground every claim in the brief and keep each composed video prompt within provider limits. Copy the timeline, IDs and end-card duration from this format, then fill every text field:
+${JSON.stringify(createDefaultMediaStoryboard(durationSeconds), null, 2)}`;
+}
 
 export const generateStoryboard = createServerFn({ method: "POST" })
   .validator(
     (input: {
       brief: string;
       strategy: unknown;
+      durationSeconds?: number;
       preferredModel?: StrategyModelRef | null;
     }) => {
       const brief = input.brief?.trim() ?? "";
       if (brief.length < 12 || brief.length > 4000) {
         throw new Error(
           "The storyboard brief must be between 12 and 4000 characters.",
+        );
+      }
+      const durationSeconds = input.durationSeconds ?? 16;
+      if (
+        !Number.isInteger(durationSeconds) ||
+        durationSeconds < 1 ||
+        durationSeconds > 60
+      ) {
+        throw new Error(
+          "The storyboard duration must be from 1 to 60 seconds.",
         );
       }
       const strategy = creativeStrategySchema.parse(input.strategy);
@@ -1296,7 +1378,7 @@ export const generateStoryboard = createServerFn({ method: "POST" })
           ...(variant?.trim() ? { variant: variant.trim() } : {}),
         };
       }
-      return { brief, strategy, preferredModel };
+      return { brief, strategy, durationSeconds, preferredModel };
     },
   )
   .handler(async ({ data }) => {
@@ -1310,7 +1392,7 @@ export const generateStoryboard = createServerFn({ method: "POST" })
         ok: false as const,
         error: "The selected creative angle is missing.",
       };
-    const prompt = `${STORYBOARD_SYSTEM}
+    const prompt = `${storyboardSystem(data.durationSeconds)}
 
 Marketing brief:
 ${data.brief}
@@ -2435,17 +2517,26 @@ export const generateStill = createServerFn({ method: "POST" })
   })
   .handler(async ({ data }) => {
     try {
-      const { getRequest, getRequestIP } = await import("@tanstack/react-start/server");
-      const { requireLocalMediaRequest } = await import("./media-access.server");
+      const { getRequest, getRequestIP } =
+        await import("@tanstack/react-start/server");
+      const { requireLocalMediaRequest } =
+        await import("./media-access.server");
       const { generateMacStill } = await import("./media-pipeline.server");
       const request = getRequest();
       requireLocalMediaRequest(request, getRequestIP());
-      const result = await generateMacStill(data.prompt, data.aspectRatio, request.signal);
+      const result = await generateMacStill(
+        data.prompt,
+        data.aspectRatio,
+        request.signal,
+      );
       return { ok: true as const, ...result, model: IMAGE_MODEL };
     } catch (error) {
       return {
         ok: false as const,
-        error: error instanceof Error ? error.message : "Mac image generation failed.",
+        error:
+          error instanceof Error
+            ? error.message
+            : "Mac image generation failed.",
       };
     }
   });

@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { buildProcessSteps, ProcessRail } from "@/components/process-rail";
+import { ProcessRecovery } from "@/components/process-recovery";
 import { AngleCard, StrategySelectionSummary } from "@/components/creative-strategy-cards";
 import { generateStill, previewNarration, startImagineVideo, pollImagineVideo, listVideoModels, AUTO_VIDEO_MODEL } from "@/lib/nomadguard/api";
 import type { VideoModel, VideoProviderId } from "@/lib/nomadguard/api";
@@ -56,15 +57,18 @@ export type StudioModel = {
 function Agent({ id, children }: { id: keyof typeof AGENTS; children: React.ReactNode }) {
   const agent = AGENTS[id];
   const Icon = agent.icon;
+  // Icon + name on their own row, content full-width below: every block in
+  // the column (agent cards, rail, panels, preview) then shares the exact
+  // same left and right edges instead of agent content sitting 3rem in.
   return (
-    <article className="flex gap-3">
-      <div className="mt-1 flex size-9 shrink-0 items-center justify-center rounded-full bg-navy text-on-navy">
-        <Icon className="size-4" aria-hidden />
-      </div>
-      <div className="min-w-0 flex-1">
+    <article className="min-w-0">
+      <div className="flex items-center gap-3">
+        <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-navy text-on-navy">
+          <Icon className="size-4" aria-hidden />
+        </div>
         <p className="text-xs font-medium tracking-wide text-emerald">{agent.name}</p>
-        <div className="mt-1 space-y-3 text-sm leading-relaxed text-ink">{children}</div>
       </div>
+      <div className="mt-3 space-y-3 text-sm leading-relaxed text-ink">{children}</div>
     </article>
   );
 }
@@ -107,6 +111,7 @@ export function StudioView({ model, onRequestMediaStoryboard }: {
   const [activeProvider, setActiveProvider] = useState<VideoProviderId | null>(null);
   const [note, setNote] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
+  const [failedStage, setFailedStage] = useState<string | null>(null);
   const [confirmVideo, setConfirmVideo] = useState(false);
   const pollRef = useRef<number | null>(null);
   const outputVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -145,6 +150,7 @@ export function StudioView({ model, onRequestMediaStoryboard }: {
       } else if (result.failed) {
         if (pollRef.current) window.clearInterval(pollRef.current);
         setVideoBusy(false);
+        setFailedStage("Video render");
         model.onStatus?.("failed", result.error || "Video generation failed.", providerJobId);
       }
     };
@@ -231,7 +237,41 @@ export function StudioView({ model, onRequestMediaStoryboard }: {
       setVideoBusy(false);
       const message = error instanceof Error ? error.message : "Video submission failed.";
       setLocalError(message);
+      setFailedStage("Video submission");
       model.onStatus?.("failed", message, null);
+    }
+  }
+
+  // Continue = resume where the cloud process stopped. With a persisted
+  // provider job id that means polling that same job again (never submitting
+  // a second paid generation); without one it resubmits the video render.
+  function continueCloudProcess() {
+    if (pollRef.current) window.clearInterval(pollRef.current);
+    setLocalError(null);
+    setFailedStage(null);
+    if (model.providerJobId && !model.videoUrl) {
+      setVideoBusy(true);
+      model.onStatus?.("generating", null, model.providerJobId);
+      void watch(model.providerJobId);
+    } else if (model.storyboard) {
+      void beginVideo();
+    } else {
+      model.onStatus?.("planning", null, null);
+    }
+  }
+
+  // Restart = drop the failed provider job and submit a fresh render.
+  function restartCloudProcess() {
+    if (pollRef.current) window.clearInterval(pollRef.current);
+    setVideoBusy(false);
+    setLocalError(null);
+    setFailedStage(null);
+    setConfirmVideo(false);
+    model.onStatus?.("planned", null, null);
+    if (model.storyboard) {
+      void beginVideo();
+    } else {
+      model.onStatus?.("planning", null, null);
     }
   }
 
@@ -250,10 +290,15 @@ export function StudioView({ model, onRequestMediaStoryboard }: {
 
   const selectedAngle = model.strategy?.angles.find((angle) => angle.id === selected) ?? model.strategy?.angles[0];
   const error = localError || model.error;
+  // The vertical film preview stays hidden until video generation has started
+  // (cloud render submitted, a Mac media run is generating, or a finished
+  // video exists — the demo project always has one). It then lives at the
+  // bottom of the single vertical column instead of a right-hand rail.
+  const videoStarted = videoBusy || model.status === "generating" || Boolean(model.videoUrl);
 
   return (
-    <div className="mx-auto grid max-w-6xl gap-4 px-3 py-4 sm:px-4 sm:py-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
-      <section className="order-2 space-y-6 lg:order-1">
+    <div className="mx-auto w-full max-w-3xl px-4 py-4 sm:py-6">
+      <section className="space-y-6">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             {model.demo ? (
@@ -308,6 +353,15 @@ export function StudioView({ model, onRequestMediaStoryboard }: {
           </p>
         )}
 
+        {!macMedia && !model.demo && model.status === "failed" && (
+          <ProcessRecovery
+            stage={failedStage}
+            onContinue={continueCloudProcess}
+            onRestart={restartCloudProcess}
+            busy={videoBusy}
+          />
+        )}
+
         <Agent id="director">
           <p>I am working from your brief, not from a stock template.</p>
           <p className="rounded-card bg-mist px-4 py-3 text-muted">{model.briefText}</p>
@@ -351,14 +405,16 @@ export function StudioView({ model, onRequestMediaStoryboard }: {
                     key={angle.id}
                     type="button"
                     onClick={() => setSelected(angle.id)}
-                    className={`rounded-card border px-4 py-3 text-left ${active ? "border-emerald bg-mist" : "border-line bg-paper"}`}
+                    className={`flex h-40 flex-col overflow-hidden rounded-card border px-4 py-3 text-left ${active ? "border-emerald bg-mist" : "border-line bg-paper"}`}
                   >
-                    <span className="flex items-center justify-between gap-2">
+                    <span className="flex shrink-0 items-center justify-between gap-2">
                       <span className="font-medium">{angle.name}</span>
-                      {active && <Check className="size-4 text-emerald" aria-label="Selected" />}
+                      {active && <Check className="size-4 shrink-0 text-emerald" aria-label="Selected" />}
                     </span>
-                    <span className="mt-1 block text-muted">{angle.concept}</span>
-                    <span className="mt-2 block text-xs text-muted">
+                    <span className="mt-1 block min-h-0 flex-1 overflow-y-auto pr-1 text-muted overscroll-contain">
+                      {angle.concept}
+                    </span>
+                    <span className="mt-2 block shrink-0 text-xs text-muted">
                       Hook {angle.scores.hookStrength} · Audience {angle.scores.audienceRelevance} · Brand{" "}
                       {angle.scores.brandAlignment} · Feasible {angle.scores.visualFeasibility}
                     </span>
@@ -400,9 +456,29 @@ export function StudioView({ model, onRequestMediaStoryboard }: {
               {model.storyboard.visualStyle}
             </p>
             {model.storyboard.characterRegistry.length > 0 && (
-              <p className="text-muted">
-                Same person in every scene: {model.storyboard.characterRegistry.map((person) => person.description).join(" ")}
-              </p>
+              <div className="space-y-2">
+                <p className="text-xs font-medium tracking-wide text-emerald">
+                  Characters ({model.storyboard.characterRegistry.length})
+                </p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {model.storyboard.characterRegistry.map((person) => (
+                    <article
+                      key={person.id}
+                      className="space-y-1 rounded-card border border-line bg-mist p-3"
+                    >
+                      <p className="text-xs font-medium text-muted">{person.id}</p>
+                      <p className="text-ink">{person.description}</p>
+                    </article>
+                  ))}
+                </div>
+                {model.storyboard.continuityRules.length > 0 && (
+                  <ul className="list-disc space-y-1 pl-4 text-muted">
+                    {model.storyboard.continuityRules.map((rule) => (
+                      <li key={rule}>{rule}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             )}
             <div className="grid gap-3">
               {model.storyboard.scenes.map((scene, index) => (
@@ -535,86 +611,86 @@ export function StudioView({ model, onRequestMediaStoryboard }: {
             </button>
           </form>
         )}
-      </section>
-
-      <aside className="order-1 lg:sticky lg:top-20 lg:order-2 lg:self-start">
-        <div className="rounded-card border border-line bg-mist p-3">
-          <div className="mx-auto overflow-hidden rounded-xl">
-            {model.videoUrl ? (
-              <video ref={outputVideoRef} className="reel-frame mx-auto" controls playsInline preload="metadata" poster={model.demo ? "/demo/thumbnail.jpg" : undefined} src={model.videoUrl} />
-            ) : (
-              <div className="reel-frame mx-auto flex items-center justify-center px-6 text-center text-sm text-on-navy">
-                The film appears here after a real render finishes.
-              </div>
-            )}
-          </div>
-          {model.videoUrl && (
-            <div className="mt-3 grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => void enterOutputFullscreen()}
-                className="rounded-full border border-line px-3 py-3 text-sm"
-              >
-                Full screen
-              </button>
-              <a
-                href={model.videoUrl}
-                download={model.demo || model.hasVerifiedMedia ? "nomadguard-final-ad.mp4" : undefined}
-                className="flex items-center justify-center gap-2 rounded-full bg-navy px-3 py-3 text-sm text-on-navy"
-              >
-                <Download className="size-4" /> Download MP4
-              </a>
+        {videoStarted && (
+          <div className="rounded-card border border-line bg-mist p-3">
+            <div className="mx-auto overflow-hidden rounded-xl">
+              {model.videoUrl ? (
+                <video ref={outputVideoRef} className="reel-frame mx-auto" controls playsInline preload="metadata" poster={model.demo ? "/demo/thumbnail.jpg" : undefined} src={model.videoUrl} />
+              ) : (
+                <div className="reel-frame mx-auto flex items-center justify-center px-6 text-center text-sm text-on-navy" role="status">
+                  Rendering the vertical film… it appears here when the render finishes.
+                </div>
+              )}
             </div>
-          )}
-          <div className="mt-3 flex flex-wrap gap-2">
-            {model.strategy && (
-              <button type="button" className="rounded-full border border-line px-3 py-2 text-xs" onClick={() => downloadJson("strategy.json", model.strategy)}>
-                Strategy JSON
-              </button>
+            {model.videoUrl && (
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => void enterOutputFullscreen()}
+                  className="rounded-full border border-line px-3 py-3 text-sm"
+                >
+                  Full screen
+                </button>
+                <a
+                  href={model.videoUrl}
+                  download={model.demo || model.hasVerifiedMedia ? "nomadguard-final-ad.mp4" : undefined}
+                  className="flex items-center justify-center gap-2 rounded-full bg-navy px-3 py-3 text-sm text-on-navy"
+                >
+                  <Download className="size-4" /> Download MP4
+                </a>
+              </div>
             )}
-            {model.creativeStrategy && (
-              <button type="button" className="rounded-full border border-line px-3 py-2 text-xs" onClick={() => downloadJson("creative-strategy.json", model.creativeStrategy)}>
-                Strategy JSON
-              </button>
+            {model.qa?.technical && model.videoUrl && (
+              <dl className="mt-4 space-y-1 text-xs text-muted">
+                <div className="flex justify-between gap-3">
+                  <dt>Duration</dt>
+                  <dd className="tabular-nums text-ink">{model.qa.technical.duration ?? "—"}s</dd>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <dt>Resolution</dt>
+                  <dd className="text-ink">{model.qa.technical.resolution}</dd>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <dt>Video</dt>
+                  <dd className="text-ink">{model.qa.technical.videoCodec}</dd>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <dt>Audio</dt>
+                  <dd className="text-ink">{model.qa.technical.audioCodec}</dd>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <dt>Technical QA</dt>
+                  <dd className="text-ink">{model.qa.technical.valid ? "Passed" : "Review"}</dd>
+                </div>
+              </dl>
             )}
-            {!macMedia && model.storyboard && (
-              <button type="button" className="rounded-full border border-line px-3 py-2 text-xs" onClick={() => downloadJson("storyboard.json", model.storyboard)}>
-                Storyboard JSON
-              </button>
-            )}
-            {model.qa && (
-              <button type="button" className="rounded-full border border-line px-3 py-2 text-xs" onClick={() => downloadJson("qa-report.json", model.qa)}>
-                QA JSON
-              </button>
-            )}
+            {model.qa?.technical?.notes && <p className="mt-3 text-xs text-muted">{model.qa.technical.notes}</p>}
           </div>
-          {model.qa?.technical && model.videoUrl && (
-            <dl className="mt-4 space-y-1 text-xs text-muted">
-              <div className="flex justify-between gap-3">
-                <dt>Duration</dt>
-                <dd className="tabular-nums text-ink">{model.qa.technical.duration ?? "—"}s</dd>
-              </div>
-              <div className="flex justify-between gap-3">
-                <dt>Resolution</dt>
-                <dd className="text-ink">{model.qa.technical.resolution}</dd>
-              </div>
-              <div className="flex justify-between gap-3">
-                <dt>Video</dt>
-                <dd className="text-ink">{model.qa.technical.videoCodec}</dd>
-              </div>
-              <div className="flex justify-between gap-3">
-                <dt>Audio</dt>
-                <dd className="text-ink">{model.qa.technical.audioCodec}</dd>
-              </div>
-              <div className="flex justify-between gap-3">
-                <dt>Technical QA</dt>
-                <dd className="text-ink">{model.qa.technical.valid ? "Passed" : "Review"}</dd>
-              </div>
-            </dl>
+        )}
+
+        <div className="flex flex-wrap gap-2">
+          {model.strategy && (
+            <button type="button" className="rounded-full border border-line px-3 py-2 text-xs" onClick={() => downloadJson("strategy.json", model.strategy)}>
+              Strategy JSON
+            </button>
           )}
-          {model.qa?.technical?.notes && <p className="mt-3 text-xs text-muted">{model.qa.technical.notes}</p>}
+          {model.creativeStrategy && (
+            <button type="button" className="rounded-full border border-line px-3 py-2 text-xs" onClick={() => downloadJson("creative-strategy.json", model.creativeStrategy)}>
+              Strategy JSON
+            </button>
+          )}
+          {!macMedia && model.storyboard && (
+            <button type="button" className="rounded-full border border-line px-3 py-2 text-xs" onClick={() => downloadJson("storyboard.json", model.storyboard)}>
+              Storyboard JSON
+            </button>
+          )}
+          {model.qa && (
+            <button type="button" className="rounded-full border border-line px-3 py-2 text-xs" onClick={() => downloadJson("qa-report.json", model.qa)}>
+              QA JSON
+            </button>
+          )}
         </div>
-      </aside>
+      </section>
     </div>
   );
 }

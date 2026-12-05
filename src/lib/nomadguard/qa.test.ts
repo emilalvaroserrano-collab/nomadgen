@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { evaluateTechnical } from "./qa.ts";
+import * as mediaQa from "./qa.ts";
 
 function render(args: string[], file: string) {
   const result = spawnSync("ffmpeg", ["-y", ...args, file], { encoding: "utf8" });
@@ -65,4 +66,84 @@ test("the finished NomadGuard master passes technical QA", () => {
   assert.equal(qa.technical.valid, true);
   assert.equal(qa.creative.passed, true);
   assert.ok(qa.creative.overallScore >= 7.5);
+});
+
+test("technical QA records native source and 1080x1920 30fps export provenance", () => {
+  const report = evaluateTechnical({
+    fileExists: true,
+    fileSizeBytes: 1200,
+    exitCode: 0,
+    stderr:
+      "Duration: 00:00:16.00, start: 0.000000\nStream #0:0: Video: h264, yuv420p, 1080x1920, 30 fps\nStream #0:1: Audio: aac",
+    requirements: {
+      minDuration: 16,
+      maxDuration: 16,
+      aspectWidth: 9,
+      aspectHeight: 16,
+      aspectTolerance: 0.01,
+      requireAudio: true,
+      targetWidth: 1080,
+      targetHeight: 1920,
+      targetFps: 30,
+      maxBlackSeconds: 0.05,
+      maxFrozenSeconds: 0.5,
+    },
+    sourceWidth: 576,
+    sourceHeight: 1024,
+    sourceFps: 24,
+    blackDuration: 0,
+    frozenDuration: 0,
+  });
+  assert.equal(report.valid, true);
+  assert.equal(report.frameRate, 30);
+  assert.equal(report.resolution, "1080x1920");
+  assert.equal(report.sourceResolution, "576x1024");
+  assert.equal(report.upscaled, true);
+});
+
+test("visual QA exposes a strict structured result parser", () => {
+  assert.equal(typeof mediaQa.parseVisualQaResult, "function");
+});
+
+test("technical QA rejects black frames and frozen shots", () => {
+  const report = evaluateTechnical({
+    fileExists: true,
+    fileSizeBytes: 1200,
+    exitCode: 0,
+    stderr:
+      "Duration: 00:00:03.00, start: 0.000000\nStream #0:0: Video: h264, yuv420p, 1080x1920, 30 fps\nStream #0:1: Audio: aac",
+    blackDuration: 0.12,
+    frozenDuration: 0.8,
+    requirements: {
+      minDuration: 3,
+      maxDuration: 3,
+      aspectWidth: 9,
+      aspectHeight: 16,
+      aspectTolerance: 0.01,
+      requireAudio: true,
+      targetWidth: 1080,
+      targetHeight: 1920,
+      targetFps: 30,
+      maxBlackSeconds: 0.05,
+      maxFrozenSeconds: 0.5,
+    },
+  });
+  assert.equal(report.valid, false);
+  assert.match(report.failures?.join(" ") ?? "", /Black frames/);
+  assert.match(report.failures?.join(" ") ?? "", /Frozen frames/);
+});
+
+test("visual QA only passes when every requested visual criterion passes", () => {
+  const result = mediaQa.parseVisualQaResult({
+    passed: true,
+    anatomy_correct: true,
+    natural_motion: false,
+    storyboard_adherent: true,
+    character_consistent: true,
+    distinct_composition: true,
+    issues: [],
+    notes: "The action is smooth.",
+  });
+  assert.equal(result.passed, false);
+  assert.equal(result.model, null);
 });
